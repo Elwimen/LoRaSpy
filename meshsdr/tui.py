@@ -16,12 +16,16 @@ btop default palette and its green→yellow→red graph gradient.
 import os
 import time
 from collections import deque
+from functools import lru_cache
 
 import numpy as np
+from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import DataTable, Footer, Static
 
@@ -60,6 +64,27 @@ def _hex(rgb, dim: float = 1.0) -> str:
     return "#%02x%02x%02x" % tuple(int(c * dim) for c in rgb)
 
 
+@lru_cache(maxsize=4096)
+def _style(spec: str) -> Style:
+    return Style.parse(spec)
+
+
+def _runs(chars: list[str], styles: list[Style]) -> Strip:
+    """One Segment per run of equally styled cells."""
+    segs, start = [], 0
+    for i in range(1, len(chars) + 1):
+        if i == len(chars) or styles[i] is not styles[start]:
+            segs.append(Segment("".join(chars[start:i]), styles[start]))
+            start = i
+    return Strip(segs)
+
+
+BARS_ARR = np.array(list(BARS))
+WF_LEVELS = 48                                              # waterfall colour steps
+WF_HEX = [_grad(WATERFALL, i / (WF_LEVELS - 1)) for i in range(WF_LEVELS)]
+WF_STYLE = [[Style(color=t, bgcolor=b) for b in WF_HEX] for t in WF_HEX]   # [upper][lower] half
+
+
 class SpectrumView(Widget):
     """Level bars + waterfall + band ruler, drawn with block characters."""
 
@@ -81,6 +106,10 @@ class SpectrumView(Widget):
         self._row_started = time.time()
         self.wf_rows = 14                          # time rows visible (set by render)
         self.wf_span_s = 20.0
+        self._lines: list[Strip] | None = None    # the drawn frame, rebuilt after tick/mark/resize
+        self._wf_strips: list[Strip] = []
+        self._wf_key = None
+        self._wf_levels = (self.floor, self.ceil - self.floor)   # levels the waterfall is drawn with
 
     # map the DC-centred FFT onto `width` columns, keeping the peak per column
     def _columns(self, db: np.ndarray, width: int) -> np.ndarray:
@@ -120,6 +149,7 @@ class SpectrumView(Widget):
             self._acc = None
             self._row_started = time.time()
             self._rows_added += 1
+        self._lines = None
         self.refresh()
 
     def mark(self, freq_hz: float, color: str, band=None):
@@ -127,13 +157,26 @@ class SpectrumView(Widget):
         self.markers.append((self._rows_added, self.col_of(freq_hz, width), color))
         if band is not None:
             self.flash[id(band)] = time.time() + 1.5
+        self._lines = None
 
-    def render(self) -> Text:
+    def on_resize(self):
+        self._lines = None
+
+    def render_line(self, y: int) -> Strip:
+        # Drawn as Strips of prebuilt Styles: a Text with a style string per cell made every
+        # frame (≈ width × height cells at 15 fps) cost most of a CPU core in style parsing
+        if self._lines is None:
+            self._lines = self._build()
+        width = max(self.size.width, 10)
+        if y < len(self._lines):
+            return self._lines[y]
+        return Strip.blank(width, self.rich_style)
+
+    def _build(self) -> list[Strip]:
         width, height = max(self.size.width, 10), max(self.size.height, 6)
-        out = Text()
+        base = self.rich_style
         if self.current is None or len(self.current) != width:
-            out.append("waiting for spectrum…", style=BTOP["graph_text"])
-            return out
+            return [Strip([Segment("waiting for spectrum…", _style(BTOP["graph_text"]))]).apply_style(base)]
         on = self.core.active                      # only bands with a receiver running
         bands = [b for b in self.core.bands if any(n in on for n in b.receivers)]
         # ruler rows: greedy stacking of overlapping bands
@@ -153,51 +196,21 @@ class SpectrumView(Widget):
         wf_h = max(1, remaining - bars_h)
         self.wf_rows = 2 * wf_h
 
+        lines: list[Strip] = []
         span = max(self.ceil - self.floor, 1.0)
-        cur = self.current
-        level = np.clip((cur - self.floor) / span, 0, 1) * bars_h * 8
+        level = np.clip((self.current - self.floor) / span, 0, 1) * bars_h * 8
         # level bars, top row first
         for r in range(bars_h - 1, -1, -1):
-            color = _grad(GRADIENT, (r + 0.5) / bars_h)
-            line = []
-            for c in range(width):
-                v = level[c] - r * 8
-                line.append(BARS[int(min(max(v, 0), 8))])
-            out.append("".join(line), style=color)
-            if r == bars_h - 1:
-                pass
-            out.append("\n")
-        # waterfall: time flows upward — newest at the bottom, 2 history rows per character row
-        # via ▀ (fg = upper half = older, bg = lower half = newer), so signals rise as they age
-        hist = list(self.history)
-        if self._acc is not None:
-            hist.append(self._acc)          # the row still being accumulated
-        marker_at = {}
-        for idx, col, color in self.markers:
-            age = self._rows_added - idx    # 0 = the row being accumulated
-            marker_at[(age, col)] = color
-        for r in range(wf_h):
-            br = wf_h - 1 - r               # 0 at the bottom = newest
-            for c in range(width):
-                ages = (2 * br + 1, 2 * br)   # upper sub-pixel older, lower sub-pixel newer
-                vals = []
-                for a in ages:
-                    vals.append(hist[-1 - a][c] if a < len(hist) else self.floor)
-                top = _grad(WATERFALL, (vals[0] - self.floor) / span)
-                bot = _grad(WATERFALL, (vals[1] - self.floor) / span)
-                mk = marker_at.get((ages[0], c)) or marker_at.get((ages[1], c))
-                if mk:
-                    out.append("◆", style=f"bold {mk} on {top}")
-                else:
-                    out.append("▀", style=f"{top} on {bot}")
-            out.append("\n")
+            cells = BARS_ARR[np.clip(level - r * 8, 0, 8).astype(int)]
+            lines.append(Strip([Segment("".join(cells), _style(_grad(GRADIENT, (r + 0.5) / bars_h)))]))
+        lines += self._waterfall(width, wf_h)
         # band ruler
         now = time.time()
         for r in rows:
             bar = [" "] * width
-            styles = [None] * width
+            styles = [BTOP["div"]] * width
             labels = [" "] * width
-            lstyles = [None] * width
+            lstyles = [""] * width
             for a, z, b in r:
                 hot = self.flash.get(id(b), 0) > now
                 col = _hex(b.color, 1.0 if hot else 0.55)
@@ -210,12 +223,8 @@ class SpectrumView(Widget):
                     if 0 <= start + i < width:
                         labels[start + i] = ch
                         lstyles[start + i] = f"bold {_hex(b.color)}" if hot else _hex(b.color, 0.9)
-            for ch, st in zip(bar, styles):
-                out.append(ch, style=st or BTOP["div"])
-            out.append("\n")
-            for ch, st in zip(labels, lstyles):
-                out.append(ch, style=st or "")
-            out.append("\n")
+            lines.append(_runs(bar, [_style(s) for s in styles]))
+            lines.append(_runs(labels, [_style(s) for s in lstyles]))
         # frequency axis
         axis = [" "] * width
         step = max(12, width // 8)
@@ -224,8 +233,50 @@ class SpectrumView(Widget):
             for i, ch in enumerate("┬" + s):
                 if c + i < width:
                     axis[c + i] = ch
-        out.append("".join(axis), style=BTOP["graph_text"])
-        return out
+        lines.append(Strip([Segment("".join(axis), _style(BTOP["graph_text"]))]))
+        return [s.apply_style(base) for s in lines]
+
+    def _waterfall(self, width: int, wf_h: int) -> list[Strip]:
+        """
+        Time flows upward — newest at the bottom, 2 history rows per character row via ▀
+        (fg = upper half = older, bg = lower half = newer), so signals rise as they age.
+        Only the bottom row (the one still accumulating) is redrawn every frame; the rest
+        when a row is added, a marker arrives or the levels glide by more than 1 dB.
+        """
+        lo, sp = self._wf_levels
+        if abs(self.floor - lo) > 1.0 or abs(max(self.ceil - self.floor, 1.0) - sp) > 1.0:
+            self._wf_levels = lo, sp = self.floor, max(self.ceil - self.floor, 1.0)
+        hist = list(self.history)
+        if self._acc is not None:
+            hist.append(self._acc)          # the row still being accumulated
+        key = (self._rows_added, len(hist), width, wf_h, self._wf_levels, len(self.markers),
+               self.markers[-1] if self.markers else None)
+        rebuild = key != self._wf_key or len(self._wf_strips) != wf_h
+        self._wf_key = key
+        n = 2 * wf_h if rebuild else 2       # history rows (ages) needed
+        vals = np.full((n, width), lo)
+        for a in range(min(n, len(hist))):
+            vals[a] = hist[-1 - a]
+        q = np.clip(np.rint((vals - lo) / sp * (WF_LEVELS - 1)), 0, WF_LEVELS - 1).astype(int).tolist()
+        marker_at: dict[int, dict[int, str]] = {}
+        for idx, col, color in self.markers:
+            marker_at.setdefault(self._rows_added - idx, {})[col] = color   # age 0 = accumulating
+        strips = self._wf_strips if not rebuild else [None] * wf_h
+        for br in (range(wf_h) if rebuild else (0,)):   # br 0 = the bottom row = newest
+            top, bot = q[2 * br + 1], q[2 * br]
+            mk_top, mk_bot = marker_at.get(2 * br + 1, {}), marker_at.get(2 * br, {})
+            chars, styles = [], []
+            for c in range(width):
+                mk = mk_top.get(c) or mk_bot.get(c)
+                if mk:
+                    chars.append("◆")
+                    styles.append(_style(f"bold {mk} on {WF_HEX[top[c]]}"))
+                else:
+                    chars.append("▀")
+                    styles.append(WF_STYLE[top[c]][bot[c]])
+            strips[wf_h - 1 - br] = _runs(chars, styles)
+        self._wf_strips = strips
+        return strips
 
 
 class Stats(Static):
@@ -351,6 +402,7 @@ class MonitorTUI(App):
         """(Re)build the decoder rows; decoders can be added/removed from the GUI or `loraspy.py decoder`."""
         dec = self.query_one("#decoders", DataTable)
         dec.clear()
+        self._decoder_sig = {}                                  # name → last drawn row
         order = {"meshtastic": 0, "meshcore": 1, "lorawan": 2, "trustedwireless": 3}
         for rx in sorted(self.core.cfg.receivers, key=lambda r: order.get(r.protocol, 9)):
             if rx.name in self.core.stats:
@@ -389,6 +441,12 @@ class MonitorTUI(App):
             if rx.name not in dec.rows:
                 continue
             row = self._decoder_row(rx.name)
+            # only changed rows: every update_cell makes the table re-render its cells
+            # (compared with the style: Rich's Text == ignores it)
+            sig = tuple((v.plain, str(v.style)) if isinstance(v, Text) else v for v in row)
+            if self._decoder_sig.get(rx.name) == sig:
+                continue
+            self._decoder_sig[rx.name] = sig
             for col, val in zip(dec.columns.keys(), row):
                 dec.update_cell(rx.name, col, val)
 
