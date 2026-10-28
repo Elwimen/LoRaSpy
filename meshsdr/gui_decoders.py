@@ -11,11 +11,11 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from . import config as C
 from .gui_dial import FrequencyDial
-from .radio import (LORAWAN_PLANS, LORAWAN_SYNC_WORD, MESHCORE_PRESETS, MESHCORE_SYNC_WORD,
-                    MESHTASTIC_SYNC_WORD, PRESETS, REGIONS)
+from .radio import (FSK_PROTOCOLS, KEYFOB_FREQUENCY_HZ, LORAWAN_PLANS, LORAWAN_SYNC_WORD, MESHCORE_PRESETS,
+                    MESHCORE_SYNC_WORD, MESHTASTIC_SYNC_WORD, PRESETS, REGIONS)
 
 PROTO_NAME = {"meshtastic": "Meshtastic", "lorawan": "LoRaWAN", "meshcore": "MeshCore",
-              "trustedwireless": "Trusted Wireless"}
+              "trustedwireless": "Trusted Wireless", "keyfob": "Key fob 433"}
 BANDWIDTHS = [62_500, 125_000, 250_000, 500_000]
 DEFAULT_SYNC = {"meshtastic": MESHTASTIC_SYNC_WORD, "lorawan": LORAWAN_SYNC_WORD, "meshcore": MESHCORE_SYNC_WORD}
 NOTE_STYLE = "color: #8a8a8a;"
@@ -144,7 +144,7 @@ class DecoderDialog(QtWidgets.QDialog):
         if d is None:
             return False
         self.info = d
-        tw = d["protocol"] == "trustedwireless"
+        tw = d["protocol"] in FSK_PROTOCOLS
         self.proto_label.setText(PROTO_NAME.get(d["protocol"], d["protocol"]))
         where = "config.jsonc" if d["origin"] == "config" else "added from the UI (decoders.jsonc)"
         if d["overridden"]:
@@ -160,8 +160,10 @@ class DecoderDialog(QtWidgets.QDialog):
                          f"use Channel settings… in the right-click menu.")
         else:
             notes.append("A frequency change is applied live; other changes restart the decoders (≈1–2 s).")
-        if tw:
+        if d["protocol"] == "trustedwireless":
             notes.append("FSK listener channel: only the frequency can be changed (must stay in 869.40–869.65 MHz).")
+        elif tw:
+            notes.append("FSK listener: only the frequency can be changed.")
         if d["origin"] == "added" and d["spec_mates"]:
             notes.append(f"Remove also removes {', '.join(d['spec_mates'])} (added together).")
         self.mates.setText("\n".join(notes))
@@ -173,7 +175,7 @@ class DecoderDialog(QtWidgets.QDialog):
 
     def _apply(self):
         params = {"frequency_hz": self.dial.value()}
-        if self.info["protocol"] != "trustedwireless":
+        if self.info["protocol"] not in FSK_PROTOCOLS:
             params.update(self.lora.values())
         ok, how = _busy(self, self.core.decoder_update, self.name, params)
         if ok:
@@ -212,7 +214,7 @@ class AddDecoderDialog(QtWidgets.QDialog):
         self.form = form = QtWidgets.QFormLayout()
         lay.addLayout(form)
         self.proto = QtWidgets.QComboBox()
-        for p in ("meshtastic", "meshcore", "lorawan", "trustedwireless"):
+        for p in ("meshtastic", "meshcore", "lorawan", "trustedwireless", "keyfob"):
             self.proto.addItem(PROTO_NAME[p], p)
         form.addRow("Protocol", self.proto)
         self.preset = QtWidgets.QComboBox()
@@ -286,7 +288,7 @@ class AddDecoderDialog(QtWidgets.QDialog):
                 self.preset.addItem(f"{key} plan ({len(plan['uplink'])} uplink channels × SF7–12 + RX2)", key)
             self.preset.addItem("Single channel", None)
         self.preset.blockSignals(False)
-        lora = p != "trustedwireless"
+        lora = p not in FSK_PROTOCOLS
         for w, on in ((self.preset, lora), (self.slot, p == "meshtastic"), (self.offset, p == "trustedwireless"),
                       (self.mregion, p == "meshtastic")):
             w.setVisible(on)
@@ -323,14 +325,16 @@ class AddDecoderDialog(QtWidgets.QDialog):
             self.dial.setValue(f)
         elif p == "lorawan":
             self.lora.load(125_000, 7, 5, LORAWAN_SYNC_WORD, False)
+        elif p == "keyfob":
+            self.dial.setValue(KEYFOB_FREQUENCY_HZ)
         elif custom:
             self.lora.sync.setText(f"0x{DEFAULT_SYNC.get(p, 0x12):02X}")
         plan = p == "lorawan" and not custom
-        self.lora.set_editable(custom and p != "trustedwireless" and not plan, sync_iq=p != "trustedwireless" and not plan)
+        self.lora.set_editable(custom and p not in FSK_PROTOCOLS and not plan, sync_iq=p not in FSK_PROTOCOLS and not plan)
         if p == "lorawan" and custom:
             self.lora.sf.setEnabled(True)
         # frequency: optional for Meshtastic (slot from the region), required for custom/single channels
-        need = custom and p in ("meshcore", "lorawan")
+        need = (custom and p in ("meshcore", "lorawan")) or p == "keyfob"
         self.set_freq.setVisible(p == "meshtastic")
         self.set_freq.setChecked(need or (self.set_freq.isChecked() and p == "meshtastic"))
         self.dial.setEnabled(need or (p == "meshtastic" and self.set_freq.isChecked()))
@@ -366,6 +370,8 @@ class AddDecoderDialog(QtWidgets.QDialog):
             else:
                 s.update(frequency_hz=self.dial.value(), bandwidth_hz=lv["bw_hz"], spreading_factors=[lv["sf"]],
                          downlink=lv["invert_iq"])
+        elif p == "keyfob":
+            s["frequency_hz"] = self.dial.value()
         else:
             if self.offset.value():
                 s["offset_khz"] = self.offset.value()
@@ -387,7 +393,7 @@ class AddDecoderDialog(QtWidgets.QDialog):
         taken = {r.name for r in self.core.cfg.receivers}
         clash = [r.name for r in rxs if r.name in taken]
         lines = [f"{r.name}: {r.frequency_hz / 1e6:.4f} MHz" +
-                 ("" if r.protocol == "trustedwireless" else
+                 ("" if r.protocol in FSK_PROTOCOLS else
                   f", {r.bw_hz / 1e3:g} kHz SF{r.sf} 4/{r.cr} sync 0x{r.sync_word:02X}" +
                   (" IQ inverted" if r.invert_iq else "")) for r in rxs[:8]]
         if len(rxs) > 8:

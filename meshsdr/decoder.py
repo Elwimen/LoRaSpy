@@ -44,6 +44,7 @@ class RxFrame:
     freq_offset_hz: float | None = None
     duration_ms: float | None = None
     timestamp: float = field(default_factory=time.time)
+    meta: dict = field(default_factory=dict)   # receiver-specific extras (keyfob: packets per press, …)
 
 
 @dataclass

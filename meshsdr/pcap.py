@@ -79,6 +79,11 @@ def comment_for(pkt) -> str:
     elif pkt.protocol == "trustedwireless":
         kv.update(station=pkt.station, addr=pkt.addr, role=pkt.role, type=pkt.kind, nbits=pkt.nbits,
                   exchange=pkt.exchange, header=pkt.header.hex())
+    elif pkt.protocol == "keyfob":
+        kv.update(fob=pkt.fob, id=pkt.device_id, button=pkt.button, type=pkt.kind,
+                  counter="" if pkt.counter is None else pkt.counter, hop=pkt.hop,
+                  check="" if pkt.counter is None else "ok" if pkt.checksum_ok else "bad",
+                  replay=1 if pkt.replay else "")
     elif pkt.protocol == "lorawan":
         if pkt.plaintext is not None:
             kv["plain"] = pkt.plaintext.hex()

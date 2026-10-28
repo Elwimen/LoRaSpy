@@ -13,6 +13,7 @@ PROTOCOL_COLORS = {  # (r, g, b); also used by the TUI
     "lorawan": (94, 166, 255),       # blue
     "meshcore": (255, 170, 64),      # orange
     "trustedwireless": (190, 130, 255),  # purple
+    "keyfob": (255, 110, 170),       # pink
     "regulatory": (120, 120, 140),   # grey
 }
 
@@ -70,6 +71,8 @@ def receiver_bands(receivers: list[ReceiverParams]) -> list[Band]:
             b.label, b.detail = f"MeshCore {kbw}", ", ".join(b.receivers)
         elif proto == "trustedwireless":
             b.label, b.detail = "TW", f"{fm:.3f} MHz, 2-FSK hop channel (encrypted)"
+        elif proto == "keyfob":
+            b.label, b.detail = "Fob", f"{fm:.3f} MHz, 2-FSK key fob ({', '.join(b.receivers)})"
         else:
             b.label, b.detail = f"Meshtastic {kbw}", ", ".join(b.receivers)
     return sorted(groups.values(), key=lambda b: (b.start_hz, b.protocol))

@@ -72,6 +72,10 @@
     // "offset_khz" shifts the set: links also run on the interleaved grid 869.420 + n·30 kHz.
     // { "protocol": "trustedwireless" },
     // { "protocol": "trustedwireless", "offset_khz": -15 },
+    // 433.92 MHz 2-FSK key fob (4 buttons, rolling code): one frame per press with device ID,
+    // button, press counter and hopping code; flags repeated codes. 433 MHz doesn't fit in one
+    // tuner window with 868 MHz: use a config of its own, or tune there (README "433 MHz key fob").
+    // { "protocol": "keyfob" },
   ],
 
   // ---------------------------------------------------------------- Meshtastic keys

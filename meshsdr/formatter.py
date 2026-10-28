@@ -83,7 +83,7 @@ class Formatter:
     def wants(self, pkt) -> bool:
         if not pkt.frame.crc_ok:
             return self.show_crc_errors
-        if pkt.protocol in ("lorawan", "trustedwireless"):
+        if pkt.protocol in ("lorawan", "trustedwireless", "keyfob"):
             return True  # headers are always readable; payload decryption is optional / impossible
         if not pkt.decrypted:
             return self.show_undecrypted
@@ -98,22 +98,26 @@ class Formatter:
         snr = signal_text(f)
         snr = f"  {snr}" if snr else ""
         proto = self.c(BOLD, {"meshtastic": "Meshtastic", "lorawan": "LoRaWAN", "meshcore": "MeshCore",
-                              "trustedwireless": "Trusted Wireless (2-FSK)"}[pkt.protocol])
+                              "trustedwireless": "Trusted Wireless (2-FSK)",
+                              "keyfob": "Key fob (2-FSK)"}[pkt.protocol])
         iq = ", inverted IQ" if f.invert_iq else ""
-        mod = "2-FSK ~10 kBd" if pkt.protocol == "trustedwireless" else f"SF{f.sf}/{f.bw_hz / 1e3:g}k{iq}"
+        mod = {"trustedwireless": "2-FSK ~10 kBd", "keyfob": "2-FSK 19.2 kBd"}.get(pkt.protocol) or \
+            f"SF{f.sf}/{f.bw_hz / 1e3:g}k{iq}"
         lines.append(f"{proto}  {ts}   Receiver: {f.receiver} ({f.frequency_hz / 1e6:.4f} MHz, {mod}){snr}")
         if not f.crc_ok:
             lines.append(self.c(RED, f"CRC ERROR — {len(f.data)} bytes, contents unreliable"))
-        elif not f.has_crc and pkt.protocol != "trustedwireless":   # its CRC is inside the encryption
+        elif not f.has_crc and pkt.protocol not in ("trustedwireless", "keyfob"):   # TW: CRC inside the encryption
             lines.append(self.c(DIM, "No payload CRC (normal for LoRaWAN downlinks) — contents unverified"))
 
         body, hex_extra = {"meshtastic": self._meshtastic, "lorawan": self._lorawan,
-                           "meshcore": self._meshcore, "trustedwireless": self._tw}[pkt.protocol](pkt)
+                           "meshcore": self._meshcore, "trustedwireless": self._tw,
+                           "keyfob": self._keyfob}[pkt.protocol](pkt)
         lines += body
         if self.fmt in ("hex", "hextext"):
             lines.append("─" * WIDTH)
-            lines.append(f"{'Bits after the sync word, packed' if pkt.protocol == 'trustedwireless' else 'LoRa frame'} "
-                         f"({len(f.data)} bytes):")
+            title = {"trustedwireless": "Bits after the sync word, packed", "keyfob": "Packet"}.get(pkt.protocol,
+                                                                                                    "LoRa frame")
+            lines.append(f"{title} ({len(f.data)} bytes):")
             lines.append(hex_dump(f.data, use_color=self.colored))
             for title, data in hex_extra:
                 lines.append("─" * WIDTH)
@@ -219,6 +223,27 @@ class Formatter:
         if self.fmt in ("text", "hextext"):
             lines.append(self.c(DIM, "Payload is encrypted (AES-128 per the radio specification): not decodable. "
                                      "Header bytes 6–7 (address field) followed the station in long frames."))
+        return lines, []
+
+    def _keyfob(self, pkt):
+        f, m = pkt.frame, pkt.frame.meta
+        counter = "—" if pkt.counter is None else f"0x{pkt.counter:02x}"
+        if pkt.counter_step is not None:
+            counter += f" (+{pkt.counter_step})"
+        check = "—" if pkt.counter is None else "ok" if pkt.checksum_ok else self.c(RED, "BAD")
+        lines = [f"Fob: {self.c(BOLD, pkt.fob or '?')} (ID {pkt.device_id})   Button: {self.c(BOLD, pkt.button)}   "
+                 f"Counter: {counter}   Hopping code: {pkt.hop or '—'}   Check: {check}"]
+        held = f"{f.duration_ms:.0f} ms" if f.duration_ms is not None else "?"
+        carrier = f", carrier {f.freq_offset_hz / 1e3:+.1f} kHz" if f.freq_offset_hz is not None else ""
+        lines.append(f"Press: {m.get('long', 0)} long + {m.get('short', 0)} short packets"
+                     + (f" ({m['long_bad']} corrupted)" if m.get("long_bad") else "")
+                     + f", {held}, " + ("released" if m.get("released") else "release not received") + carrier)
+        if pkt.error:
+            lines.append(self.c(RED, pkt.error))
+        for n in pkt.notes:
+            lines.append(self.c(RED if pkt.replay else YELLOW, n))
+        if self.fmt in ("text", "hextext") and pkt.counter is not None:
+            lines.append(self.c(DIM, "The hopping code changes every press and looks encrypted: shown, not decoded."))
         return lines, []
 
     def _meshcore(self, pkt):
@@ -414,6 +439,13 @@ class Formatter:
                         "nbits": pkt.nbits, "bits": f.bits, "header": pkt.header.hex(),
                         "duration_ms": f.duration_ms, "freq_offset_hz": f.freq_offset_hz, "decrypted": False})
             return json.dumps(rec, ensure_ascii=False)
+        if pkt.protocol == "keyfob":
+            rec.update({"type": pkt.kind, "fob": pkt.fob, "device_id": pkt.device_id, "buttons": pkt.buttons,
+                        "frame_no": pkt.frame_no, "counter": pkt.counter, "counter_step": pkt.counter_step,
+                        "hop": pkt.hop, "checksum_ok": pkt.checksum_ok, "replay": pkt.replay,
+                        "packets": f.meta, "duration_ms": f.duration_ms, "freq_offset_hz": f.freq_offset_hz,
+                        "notes": pkt.notes, "error": pkt.error, "decrypted": False})
+            return json.dumps(rec, ensure_ascii=False)
         if pkt.protocol == "meshcore":
             rec.update({"type": pkt.kind, "route": pkt.route, "path": [h.hex() for h in pkt.path],
                         "channel": pkt.channel, "identity": pkt.identity, "decrypted": pkt.decrypted,
@@ -506,6 +538,17 @@ def summarize(pkt, node_db: NodeDB | None = None) -> dict:
         out["src"], out["dst"] = f"{pkt.station} · id {pkt.addr}" if pkt.addr else pkt.station, pkt.role
         out["text"] = f"🔒 {pkt.nbits} bits · hdr {pkt.header[:6].hex()}…"
         out["ok"] = True
+        return out
+    if pkt.protocol == "keyfob":
+        out["kind"] = "FOB" if pkt.kind == "press" else "FOB partial"
+        out["src"] = f"{pkt.fob} · {pkt.device_id}" if pkt.fob else pkt.device_id
+        out["dst"] = f"button {pkt.button}"
+        ctr = "" if pkt.counter is None else f"ctr 0x{pkt.counter:02x}" + \
+            (f" (+{pkt.counter_step})" if pkt.counter_step not in (None, 1) else "")
+        out["text"] = " · ".join(x for x in (ctr, f"🔒 {pkt.hop}" if pkt.hop else "",
+                                             f"{pkt.frame.duration_ms:.0f} ms" if pkt.frame.duration_ms else "",
+                                             "REPLAY?" if pkt.replay else "") if x)
+        out["ok"] = pkt.checksum_ok or pkt.counter is None
         return out
     if pkt.protocol == "meshcore":
         fl = pkt.fields

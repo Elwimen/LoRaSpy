@@ -330,6 +330,39 @@ Wireshark with:
 It costs about half a CPU core with all 7 channels on; untick the "Trusted Wireless" group in
 the decoder list to stop it.
 
+## 433 MHz key fob
+
+A receiver for a 4-button **433.92 MHz 2-FSK remote** (19.2 kBd Manchester, ±42 kHz deviation),
+worked out from captures of one such fob. Field names come from which bits changed between
+presses, not from a specification. A press sends a ~110 ms wake-up, 4 identical long packets
+and a short packet every ~70 ms while the button is held, then a release packet:
+
+| Long packet byte | Field |
+|---|---|
+| 0 | type `0x26` (short `0x2a`, release `0x2c`) |
+| 1–4 | device ID |
+| 5–6 | button, one-hot: `0x0800` = 1, `0x0400` = 2, `0x0200` = 3, `0x0100` = 4; frame number in bits 7–2 |
+| 7 | press counter, +1 per press, shared by all buttons |
+| 8–11 | 32-bit hopping code: changes completely every press, no linear function of counter and button |
+| 12 | XOR of bytes 0–11 |
+
+```jsonc
+{ "protocol": "keyfob" }                               // 433.92 MHz, 150 kHz channel
+{ "protocol": "keyfob", "frequency_hz": 433.88e6 }     // or another frequency
+```
+
+433 MHz is far from the LoRa channels, so the SDR has to be tuned there: a config with only
+the fob receiver tunes there by itself; added next to 868 MHz decoders (`loraspy.py decoder add
+protocol=keyfob`) it idles until you `loraspy.py tune 433.8M` (433.8, not 433.92: keeps the
+RTL-SDR's DC spike out of the fob's channel). A fob next to the antenna overloads the RTL-SDR at
+40 dB gain (see "Gain and clipping"); at 0 dB the test fob still decoded at 10–25 dB SNR.
+
+Every press is **one** frame, sent at release, with fob (F1, F2, … by device ID), button,
+counter and its step since that fob's last press (gaps = missed presses), the hopping code
+(shown, not decoded), the number of long/short packets and how long the button was held. A
+counter and hopping code received a second time is flagged as a possible **replay**. The
+receiver costs about a quarter of a CPU core.
+
 ## IQ recordings
 
 `loraspy.py record` saves raw IQ samples, for looking at signals LoRaSpy doesn't decode

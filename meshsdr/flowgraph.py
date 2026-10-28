@@ -33,7 +33,7 @@ from gnuradio.filter import firdes
 from .config import SdrConfig
 from .decoder import RxFrame
 from .grlora import import_lora_sdr
-from .radio import ReceiverParams, sync_word_symbols
+from .radio import FSK_PROTOCOLS, ReceiverParams, sync_word_symbols
 
 log = logging.getLogger(__name__)
 
@@ -383,7 +383,7 @@ class MonitorFlowgraph(gr.top_block):
         conjs: dict[tuple, tuple[object, list]] = {}
         max_sf: dict[tuple, int] = {}
         wired: set[tuple] = set()
-        lora_rxs = [rx for rx in receivers if rx.protocol != "trustedwireless"]
+        lora_rxs = [rx for rx in receivers if rx.protocol not in FSK_PROTOCOLS]
         for rx in lora_rxs:
             key = (rx.frequency_hz, rx.bw_hz)
             max_sf[key] = max(max_sf.get(key, 0), rx.sf)
@@ -453,6 +453,7 @@ class MonitorFlowgraph(gr.top_block):
             self.py_blocks += [snr, sink]
         self._build_fsk([rx for rx in receivers if rx.protocol == "trustedwireless"], source, center, samp_rate,
                         on_frame)
+        self._build_keyfob([rx for rx in receivers if rx.protocol == "keyfob"], source, center, samp_rate, on_frame)
         self._update_range()
         self._apply_gates()
         self._topo_lock = threading.RLock()   # start/stop (watchdog vs. shutdown)
@@ -509,6 +510,34 @@ class MonitorFlowgraph(gr.top_block):
             self.py_blocks.append(sink)
         log.info("FSK listener: %d channels around %.4f MHz (%g kS/s → %g kS/s per channel)",
                  len(rxs), mid / 1e6, rate_w / 1e3, rate_w / decim_c / 1e3)
+
+    def _build_keyfob(self, rxs, source, center, samp_rate, on_frame):
+        """433 MHz key fobs (keyfob_rx): one C++ channel filter per receiver down to ~250 kS/s
+        (13 samples per 19.2 kBd symbol) feeding a Python burst demodulator. Gated like the others."""
+        if not rxs:
+            return
+        from .keyfob_rx import KeyfobSink
+
+        decim = max(1, int(round(samp_rate / 250e3)))
+        rate = samp_rate / decim
+        for rx in rxs:
+            taps = firdes.low_pass(1.0, samp_rate, rx.bw_hz / 2, rx.bw_hz / 6)
+            fgate = blocks.copy(gr.sizeof_gr_complex)
+            chan = filter.freq_xlating_fir_filter_ccc(decim, taps, rx.frequency_hz - center, samp_rate)
+            self._xlates.append([chan, rx.frequency_hz, None])
+            key = ("keyfob", rx.name)
+            self._filter_gate[key] = fgate
+            self._groups[key] = {"entry": self._xlates[-1], "names": [rx.name], "bw": rx.bw_hz,
+                                 "protocol": rx.protocol, "configured": rx.frequency_hz, "window": None}
+            self._rx_group[rx.name] = key
+            gate = blocks.copy(gr.sizeof_gr_complex)
+            sink = KeyfobSink(rx, rate, on_frame, self.rssi_offset, self.spectrum)
+            self.connect(source, fgate, chan, gate, sink)
+            self._rx_gate[rx.name] = gate
+            self._rx_key[rx.name] = key
+            self.py_blocks.append(sink)
+            log.info("keyfob listener %s: %.4f MHz, %g kHz (%g kS/s)", rx.name, rx.frequency_hz / 1e6,
+                     rx.bw_hz / 1e3, rate / 1e3)
 
     def _apply_gates(self):
         active = self.enabled & self.in_range           # out-of-range receivers idle

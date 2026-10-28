@@ -21,8 +21,8 @@ BOX = {"spectrum": "#3d7b46", "decoders": "#8a882e", "packets": "#423ba5", "deta
 WATERFALL_STOPS = [(0.0, (5, 7, 16)), (0.25, (18, 42, 85)), (0.5, (61, 123, 70)),
                    (0.75, (203, 192, 108)), (1.0, (220, 76, 76))]
 PROTO_NAME = {"meshtastic": "Meshtastic", "lorawan": "LoRaWAN", "meshcore": "MeshCore",
-              "trustedwireless": "Trusted Wireless"}
-PROTO_ORDER = ["meshtastic", "meshcore", "lorawan", "trustedwireless"]
+              "trustedwireless": "Trusted Wireless", "keyfob": "Key fob 433"}
+PROTO_ORDER = ["meshtastic", "meshcore", "lorawan", "trustedwireless", "keyfob"]
 MAX_COLS = 1024        # waterfall columns at most (max-pooled from the FFT bins; ≈ screen width)
 FLOOR_TAU_S = 8.0      # auto levels: the noise-floor estimate glides with this time constant
 
