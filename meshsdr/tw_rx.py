@@ -155,7 +155,7 @@ class TwChannelSink(gr.sync_block):
             else:
                 seg_end, done = n, False
                 self._quiet = int(gaps[-1])
-            chunk = x[i:seg_end]
+            chunk = x[i:seg_end].copy()     # x is GNU Radio's buffer: reused after work() returns
             self._burst.append(chunk)
             self._burst_len += len(chunk)
             if self._burst_len > MAX_BURST_S * self.fs:        # a carrier, not a frame: drop it
