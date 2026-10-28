@@ -97,9 +97,15 @@ def find_sync(bits: str, search: int = 160) -> int | None:
 
 
 class TwChannelSink(gr.sync_block):
+    # burst detection; other FSK receivers (keyfob_rx) subclass this with their own limits
+    THRESHOLD_DB = THRESHOLD_DB
+    MAX_BURST_S = MAX_BURST_S
+    QUIET_S = 0.002             # a burst ends after this long below the threshold
+    SMOOTH_S = 0.0005           # power averaging window
+
     def __init__(self, rx: ReceiverParams, fs: float, on_frame: Callable[[RxFrame], None],
-                 rssi_offset: Callable[[], float | None] = lambda: None, adc=None):
-        gr.sync_block.__init__(self, name=f"tw_{rx.name}", in_sig=[np.complex64], out_sig=None)
+                 rssi_offset: Callable[[], float | None] = lambda: None, adc=None, prefix: str = "tw"):
+        gr.sync_block.__init__(self, name=f"{prefix}_{rx.name}", in_sig=[np.complex64], out_sig=None)
         self.rx, self.fs, self.on_frame = rx, fs, on_frame
         self.rssi_offset, self.adc = rssi_offset, adc
         self.noise = None                   # channel noise power (EWMA of quiet periods)
@@ -118,10 +124,11 @@ class TwChannelSink(gr.sync_block):
         if self._t0 is None:
             self._t0 = time.time() - self.nitems_read(0) / self.fs
         self._base = self.nitems_read(0)
-        p = np.convolve(np.abs(x) ** 2, np.ones(25, np.float32) / 25, "same")      # 0.5 ms power
+        k = max(1, int(self.SMOOTH_S * self.fs))
+        p = np.convolve(np.abs(x) ** 2, np.ones(k, np.float32) / k, "same")
         if self.noise is None:
             self.noise = float(np.median(p)) + 1e-12
-        thr = self.noise * 10 ** (THRESHOLD_DB / 10)
+        thr = self.noise * 10 ** (self.THRESHOLD_DB / 10)
         on = p > thr
         if self._burst is None and not on.any():
             self.noise = 0.97 * self.noise + 0.03 * float(np.median(p))
@@ -141,8 +148,8 @@ class TwChannelSink(gr.sync_block):
                 self._burst, self._burst_len, self._quiet = [head], len(head), 0
                 self._burst_start = self._base + s - len(head)
                 i = s
-            # inside a burst: take samples until the power has been low for 2 ms
-            q = int(0.002 * self.fs)
+            # inside a burst: take samples until the power has been low for QUIET_S
+            q = int(self.QUIET_S * self.fs)
             on_pos = np.flatnonzero(on[i:])
             prev = -1 - self._quiet                       # last loud sample, relative to i
             nxt = np.r_[on_pos, n - i]
@@ -158,7 +165,7 @@ class TwChannelSink(gr.sync_block):
             chunk = x[i:seg_end].copy()     # x is GNU Radio's buffer: reused after work() returns
             self._burst.append(chunk)
             self._burst_len += len(chunk)
-            if self._burst_len > MAX_BURST_S * self.fs:        # a carrier, not a frame: drop it
+            if self._burst_len > self.MAX_BURST_S * self.fs:        # a carrier, not a frame: drop it
                 self._burst, done = None, False
                 i = seg_end
                 continue
