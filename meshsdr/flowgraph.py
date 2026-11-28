@@ -2,16 +2,17 @@
 GNU Radio flowgraph: one RTL-SDR (or IQ file) source feeding one gr-lora_sdr
 demodulator chain per configured receiver (any protocol).
 
-    source ─┬─ freq_xlating_fir (shift + low-pass + decimate to 4×BW) ─ frame_sync ─ fft_demod ─
-            │   gray_mapping ─ deinterleaver ─ hamming_dec ─ header_decoder ─ dewhitening ─
-            │   crc_verif ─ FrameSink ──► on_frame(RxFrame)
-            │                     frame_sync[1] ─ SnrProbe (per-frame SNR estimate)
-            └─ (next receiver ...)
+    source ─┬─ SpectrumTap (spectrum, ADC level) · IqTap (IQ recordings)
+            └─ Fanout ─┬─ freq_xlating_fir (shift + low-pass + decimate to 4×BW) ─ Fanout ─┬─ frame_sync ─
+                       │   fft_demod ─ gray_mapping ─ deinterleaver ─ hamming_dec ─        │
+                       │   header_decoder ─ dewhitening ─ crc_verif ─ FrameSink ──► on_frame(RxFrame)
+                       │                     frame_sync[1] ─ SnrProbe (per-frame SNR)    └─ (next SF ...)
+                       └─ (next channel filter ...)
 
 Receivers on the same frequency and bandwidth (e.g. Meshtastic LongFast and
 MediumSlow on EU_868, or LoRaWAN SF7..SF12 on one channel) share one channel
 filter and get one demodulator each. Inverted-IQ receivers (LoRaWAN downlinks)
-get a conjugate block after the shared filter.
+get a conjugate block after the shared filter. The Fanouts are the on/off gates.
 """
 
 import logging
@@ -52,6 +53,50 @@ RX_PREAMBLE_LEN = 8
 # wake-ups/s, and about half the process's CPU spent waking threads. Bigger writes cut the total
 # from ~1.95 to ~0.85 cores (7 of 61 decoders on). Measured: 64k ≈ 1.0, 256k ≈ 0.82, 1M ≈ 0.88.
 SOURCE_BUFFER_ITEMS = 1 << 18
+
+
+class Fanout(gr.hier_block2):
+    """
+    One input, N outputs, each switched on or off with set_port(): an open output passes the
+    input on, a closed one gets nothing, so the blocks behind it do no work. Inside it is one
+    blocks.copy per output (C++, a thread each, no GIL). One of these sits behind the source
+    with an output per channel filter, and one behind each filter shared by several
+    demodulators. A native C++ 1→N block was tried and measured no faster (2026-11), and a
+    Python one was 3× slower with many decoders on (GIL).
+    """
+
+    def __init__(self, name: str, n_out: int):
+        gr.hier_block2.__init__(self, name, gr.io_signature(1, 1, gr.sizeof_gr_complex),
+                                gr.io_signature(n_out, n_out, gr.sizeof_gr_complex))
+        self._copies = []
+        for i in range(n_out):
+            c = blocks.copy(gr.sizeof_gr_complex)
+            c.set_enabled(False)
+            self.connect(self, c, (self, i))
+            self._copies.append(c)
+
+    def set_port(self, port: int, on: bool):
+        self._copies[port].set_enabled(on)
+
+    def set_min_output_buffer(self, port: int, n: int):
+        self._copies[port].set_min_output_buffer(0, n)   # copy only honours the per-port form
+
+
+class _Gate:
+    """One output of a Fanout, switched like the old blocks.copy gate (set_enabled)."""
+
+    def __init__(self, fanout, port: int):
+        self.fanout, self.port = fanout, port
+
+    def set_enabled(self, on: bool):
+        self.fanout.set_port(self.port, on)
+
+
+class _OpenGate:
+    """A consumer that needs no gate of its own: the only one behind a gated filter."""
+
+    def set_enabled(self, on: bool):
+        pass
 
 
 class SnrProbe(gr.sync_block):
@@ -378,94 +423,106 @@ class MonitorFlowgraph(gr.top_block):
         self._source = source
 
         # Everything stays connected for the whole run. Receivers are switched on and off with
-        # gates (blocks.copy: when disabled it drops its input): one in front of each channel
-        # filter (closed when none of its receivers is on, so the filter costs nothing) and one
-        # in front of each demodulator. Rewiring a running flowgraph instead (lock/disconnect/
-        # unlock) intermittently wedged it for good in this GNU Radio build.
+        # gates: one Fanout behind the source with an output per channel filter (closed while
+        # none of its receivers is on, so the filter costs nothing), and one Fanout behind each
+        # filter shared by several demodulators, with an output per demodulator. Rewiring a
+        # running flowgraph instead (lock/disconnect/unlock) intermittently wedged it for good
+        # in this GNU Radio build.
         self._rx_gate: dict[str, object] = {}
         self._rx_key: dict[str, tuple] = {}
         self._filter_gate: dict[tuple, object] = {}
         self.enabled: set[str] = {rx.name for rx in receivers}
-        filters: dict[tuple, tuple[object, list]] = {}   # (freq, bw) → (head block, edges source→head)
-        conjs: dict[tuple, tuple[object, list]] = {}
-        max_sf: dict[tuple, int] = {}
-        wired: set[tuple] = set()
-        lora_rxs = [rx for rx in receivers if rx.protocol not in FSK_PROTOCOLS]
-        for rx in lora_rxs:
-            key = (rx.frequency_hz, rx.bw_hz)
-            max_sf[key] = max(max_sf.get(key, 0), rx.sf)
-        for rx in lora_rxs:
-            key = (rx.frequency_hz, rx.bw_hz)
-            if key not in filters:
-                fgate = blocks.copy(gr.sizeof_gr_complex)
-                self.connect(source, fgate)
-                self._filter_gate[key] = fgate
-                head, edges = self._channel_filter(fgate, rx, center, samp_rate)
-                self._groups[key] = {"entry": self._last_xlate, "names": [], "bw": rx.bw_hz, "protocol": rx.protocol,
-                                     "configured": rx.frequency_hz, "window": None}
-                # frame_sync wants slightly more than one symbol (2^SF × OS) per call
-                head.set_min_output_buffer(4 * (2 ** max_sf[key]) * OS_FACTOR)
-                # channel power in 1 ms blocks for RSSI/SNR (C++ does the per-sample work)
-                ch_rate = rx.bw_hz * OS_FACTOR
-                n_int = max(1, int(ch_rate / 1000))
-                mag = blocks.complex_to_mag_squared()
-                integ = blocks.integrate_ff(n_int)
-                scale = blocks.multiply_const_ff(1.0 / n_int)
-                probe = PowerProbe(f"{key[0] / 1e6:.4f}_{key[1] // 1000}k", ch_rate / n_int)
-                self.py_blocks.append(probe)
-                edges = edges + [("s", head, 0, mag, 0), ("s", mag, 0, integ, 0), ("s", integ, 0, scale, 0),
-                                 ("s", scale, 0, probe, 0)]
-                filters[key] = (head, edges, probe)
-            head, edges, probe = filters[key]
-            edges = list(edges)
-            if rx.invert_iq:
-                if key not in conjs:
-                    # Inverted IQ (LoRaWAN downlinks) is the complex conjugate of the signal
-                    conj = blocks.conjugate_cc()
-                    conj.set_min_output_buffer(4 * (2 ** max_sf[key]) * OS_FACTOR)
-                    conjs[key] = (conj, [("s", head, 0, conj, 0)])
-                conj, cedges = conjs[key]
-                edges += cedges
-                head = conj
+        by_key: dict[tuple, list[ReceiverParams]] = {}          # (freq, bw) → receivers sharing that filter
+        for rx in receivers:
+            if rx.protocol not in FSK_PROTOCOLS:
+                by_key.setdefault((rx.frequency_hz, rx.bw_hz), []).append(rx)
+        fsk_rxs = [rx for rx in receivers if rx.protocol == "trustedwireless"]
+        fob_rxs = [rx for rx in receivers if rx.protocol == "keyfob"]
+        n_src = len(by_key) + (1 if fsk_rxs else 0) + len(fob_rxs)
+        self._src_fanout = Fanout("source_fanout", n_src) if n_src else None
+        self._src_ports = iter(range(n_src))
+        if self._src_fanout is not None:
+            self.connect(source, self._src_fanout)
+            self.py_blocks.append(self._src_fanout)
+            for port in range(n_src):   # pass the source's big writes on whole (see SOURCE_BUFFER_ITEMS)
+                self._src_fanout.set_min_output_buffer(port, SOURCE_BUFFER_ITEMS)
 
-            sync = lora_sdr.frame_sync(int(rx.frequency_hz), rx.bw_hz, rx.sf, False,
-                                       sync_word_symbols(rx.sync_word, rx.sf), OS_FACTOR, RX_PREAMBLE_LEN)
-            demod = lora_sdr.fft_demod(soft_decoding, True)
-            gray = lora_sdr.gray_mapping(soft_decoding)
-            deint = lora_sdr.deinterleaver(soft_decoding)
-            hamming = lora_sdr.hamming_dec(soft_decoding)
-            header = lora_sdr.header_decoder(False, rx.cr - 4, 255, True, 1 if rx.ldro else 0, False)
-            dewhite = lora_sdr.dewhitening()
-            crc = lora_sdr.crc_verif(0, False)
-            snr = SnrProbe()
-            sink = FrameSink(rx, snr, on_frame, probe, self.rssi_offset, self.spectrum)
-            gate = blocks.copy(gr.sizeof_gr_complex)
-            # frame_sync wants slightly more than one symbol per call; copy only honours the per-port form
-            gate.set_min_output_buffer(0, 4 * (2 ** rx.sf) * OS_FACTOR)
-            chain = [gate, sync, demod, gray, deint, hamming, header, dewhite, crc, sink]
-            edges.append(("s", head, 0, gate, 0))
-            edges += [("s", a, 0, b, 0) for a, b in zip(chain, chain[1:])]
-            edges.append(("s", sync, 1, snr, 0))
-            edges.append(("m", header, "frame_info", sync, "frame_info"))
-            for kind, a, pa, b, pb in edges:
-                if kind == "m":
-                    self.msg_connect((a, pa), (b, pb))
-                elif (a, pa, b, pb) not in wired:   # filter / conjugate edges are shared
-                    wired.add((a, pa, b, pb))
-                    self.connect((a, pa), (b, pb))
-            self._rx_gate[rx.name] = gate
-            self._rx_key[rx.name] = key
-            self._groups[key]["names"].append(rx.name)
-            self._rx_group[rx.name] = key
-            self.py_blocks += [snr, sink]
-        self._build_fsk([rx for rx in receivers if rx.protocol == "trustedwireless"], source, center, samp_rate,
-                        on_frame)
-        self._build_keyfob([rx for rx in receivers if rx.protocol == "keyfob"], source, center, samp_rate, on_frame)
+        for key, rxs in by_key.items():
+            fgate, tap = self._source_gate()
+            self._filter_gate[key] = fgate
+            head = self._channel_filter(tap, rxs[0], center, samp_rate)
+            self._groups[key] = {"entry": self._last_xlate, "names": [rx.name for rx in rxs], "bw": key[1],
+                                 "protocol": rxs[0].protocol, "configured": key[0], "window": None}
+            # frame_sync wants slightly more than one symbol (2^SF × OS) per call
+            min_buf = 4 * (2 ** max(rx.sf for rx in rxs)) * OS_FACTOR
+            head.set_min_output_buffer(min_buf)
+            # channel power in 1 ms blocks for RSSI/SNR (C++ does the per-sample work)
+            ch_rate = key[1] * OS_FACTOR
+            n_int = max(1, int(ch_rate / 1000))
+            mag = blocks.complex_to_mag_squared()
+            integ = blocks.integrate_ff(n_int)
+            scale = blocks.multiply_const_ff(1.0 / n_int)
+            probe = PowerProbe(f"{key[0] / 1e6:.4f}_{key[1] // 1000}k", ch_rate / n_int)
+            self.py_blocks.append(probe)
+            self.connect(head, mag, integ, scale, probe)
+            for inv in (False, True):
+                group = [rx for rx in rxs if rx.invert_iq == inv]
+                if not group:
+                    continue
+                stream = head
+                if inv:
+                    # Inverted IQ (LoRaWAN downlinks) is the complex conjugate of the signal
+                    stream = blocks.conjugate_cc()
+                    stream.set_min_output_buffer(min_buf)
+                    self.connect(head, stream)
+                fan = None
+                if len(rxs) > 1:     # a lone receiver is switched by its filter's gate alone
+                    fan = Fanout(f"rx_fanout_{key[0] / 1e6:.4f}_{key[1] // 1000}k{'_inv' if inv else ''}",
+                                 len(group))
+                    self.connect(stream, fan)
+                    self.py_blocks.append(fan)
+                for port, rx in enumerate(group):
+                    if fan is None:
+                        gate, entry = _OpenGate(), stream
+                    else:
+                        gate, entry = _Gate(fan, port), (fan, port)
+                        fan.set_min_output_buffer(port, 4 * (2 ** rx.sf) * OS_FACTOR)
+                    self._build_lora_demod(rx, entry, probe, soft_decoding, on_frame, lora_sdr)
+                    self._rx_gate[rx.name] = gate
+                    self._rx_key[rx.name] = key
+                    self._rx_group[rx.name] = key
+        self._build_fsk(fsk_rxs, center, samp_rate, on_frame)
+        self._build_keyfob(fob_rxs, center, samp_rate, on_frame)
+        assert next(self._src_ports, None) is None, "source fanout ports left unconnected"
         self._update_range()
         self._apply_gates()
         self._topo_lock = threading.RLock()   # start/stop (watchdog vs. shutdown)
         self.running = False
-        log.info("%d demodulators on %d channel filters", len(receivers), len(filters))
+        log.info("%d demodulators on %d channel filters", len(receivers), n_src)
+
+    def _source_gate(self):
+        """The next output of the source fanout: (its gate, its (block, port) endpoint)."""
+        port = next(self._src_ports)
+        return _Gate(self._src_fanout, port), (self._src_fanout, port)
+
+    def _build_lora_demod(self, rx: ReceiverParams, entry, probe, soft_decoding: bool, on_frame, lora_sdr):
+        """gr-lora_sdr's receive chain for one receiver, fed from `entry` (block or (block, port))."""
+        sync = lora_sdr.frame_sync(int(rx.frequency_hz), rx.bw_hz, rx.sf, False,
+                                   sync_word_symbols(rx.sync_word, rx.sf), OS_FACTOR, RX_PREAMBLE_LEN)
+        demod = lora_sdr.fft_demod(soft_decoding, True)
+        gray = lora_sdr.gray_mapping(soft_decoding)
+        deint = lora_sdr.deinterleaver(soft_decoding)
+        hamming = lora_sdr.hamming_dec(soft_decoding)
+        header = lora_sdr.header_decoder(False, rx.cr - 4, 255, True, 1 if rx.ldro else 0, False)
+        dewhite = lora_sdr.dewhitening()
+        crc = lora_sdr.crc_verif(0, False)
+        snr = SnrProbe()
+        sink = FrameSink(rx, snr, on_frame, probe, self.rssi_offset, self.spectrum)
+        self.connect(entry, sync)
+        self.connect(sync, demod, gray, deint, hamming, header, dewhite, crc, sink)
+        self.connect((sync, 1), snr)
+        self.msg_connect((header, "frame_info"), (sync, "frame_info"))
+        self.py_blocks += [snr, sink]
 
     def connect(self, *points):
         # Keep a Python reference to every block ever connected, so Python blocks (SpectrumTap,
@@ -476,7 +533,7 @@ class MonitorFlowgraph(gr.top_block):
                 self._keep.append(b)
         return super().connect(*points)
 
-    def _build_fsk(self, rxs, source, center, samp_rate, on_frame):
+    def _build_fsk(self, rxs, center, samp_rate, on_frame):
         """2-FSK hop channels (tw_rx): one C++ filter cuts out their block at 250 kS/s, then one
         narrow C++ channel filter per hop channel to 50 kS/s feeds a Python burst demodulator.
         Gated like the LoRa receivers (wide gate open while any of the channels is on)."""
@@ -492,17 +549,22 @@ class MonitorFlowgraph(gr.top_block):
         rate_w = samp_rate / decim_w
         if (hi - lo) / 2 > rate_w * 0.45:
             raise ValueError("trustedwireless channels span more than the SDR's bandwidth allows")
-        fgate = blocks.copy(gr.sizeof_gr_complex)
+        fgate, tap = self._source_gate()
         wide = filter.freq_xlating_fir_filter_ccc(decim_w, firdes.low_pass(1.0, samp_rate, (hi - lo) / 2 + 5e3, 20e3),
                                                   mid - center, samp_rate)
-        self.connect(source, fgate, wide)
+        self.connect(tap, wide)
         self._xlates.append([wide, mid, None])
         key = ("fsk", mid)
         self._filter_gate[key] = fgate
         decim_c = max(1, int(round(rate_w / 50e3)))
         taps = firdes.low_pass(1.0, rate_w, 9e3, 4e3)        # ±9 kHz: the neighbours sit 30 kHz away
-        for rx in rxs:
-            gate = blocks.copy(gr.sizeof_gr_complex)
+        fan = None
+        if len(rxs) > 1:
+            fan = Fanout("tw_fanout", len(rxs))
+            self.connect(wide, fan)
+            self.py_blocks.append(fan)
+        for port, rx in enumerate(rxs):
+            gate, entry = (_OpenGate(), wide) if fan is None else (_Gate(fan, port), (fan, port))
             chan = filter.freq_xlating_fir_filter_ccc(decim_c, taps, rx.frequency_hz - mid, rate_w)
             self._xlates.append([chan, rx.frequency_hz, mid])          # relative to the block, not the tuner
             gkey = ("tw", rx.name)
@@ -511,16 +573,17 @@ class MonitorFlowgraph(gr.top_block):
                                   "protocol": rx.protocol, "configured": rx.frequency_hz, "window": (mid - half, mid + half)}
             self._rx_group[rx.name] = gkey
             sink = TwChannelSink(rx, rate_w / decim_c, on_frame, self.rssi_offset, self.spectrum)
-            self.connect(wide, gate, chan, sink)
+            self.connect(entry, chan, sink)
             self._rx_gate[rx.name] = gate
             self._rx_key[rx.name] = key
             self.py_blocks.append(sink)
         log.info("FSK listener: %d channels around %.4f MHz (%g kS/s → %g kS/s per channel)",
                  len(rxs), mid / 1e6, rate_w / 1e3, rate_w / decim_c / 1e3)
 
-    def _build_keyfob(self, rxs, source, center, samp_rate, on_frame):
+    def _build_keyfob(self, rxs, center, samp_rate, on_frame):
         """433 MHz key fobs (keyfob_rx): one C++ channel filter per receiver down to ~250 kS/s
-        (13 samples per 19.2 kBd symbol) feeding a Python burst demodulator. Gated like the others."""
+        (13 samples per 19.2 kBd symbol) feeding a Python burst demodulator. Its source-fanout
+        output is its only gate (one receiver per filter)."""
         if not rxs:
             return
         from .keyfob_rx import KeyfobSink
@@ -529,7 +592,7 @@ class MonitorFlowgraph(gr.top_block):
         rate = samp_rate / decim
         for rx in rxs:
             taps = firdes.low_pass(1.0, samp_rate, rx.bw_hz / 2, rx.bw_hz / 6)
-            fgate = blocks.copy(gr.sizeof_gr_complex)
+            fgate, tap = self._source_gate()
             chan = filter.freq_xlating_fir_filter_ccc(decim, taps, rx.frequency_hz - center, samp_rate)
             self._xlates.append([chan, rx.frequency_hz, None])
             key = ("keyfob", rx.name)
@@ -537,10 +600,9 @@ class MonitorFlowgraph(gr.top_block):
             self._groups[key] = {"entry": self._xlates[-1], "names": [rx.name], "bw": rx.bw_hz,
                                  "protocol": rx.protocol, "configured": rx.frequency_hz, "window": None}
             self._rx_group[rx.name] = key
-            gate = blocks.copy(gr.sizeof_gr_complex)
             sink = KeyfobSink(rx, rate, on_frame, self.rssi_offset, self.spectrum)
-            self.connect(source, fgate, chan, gate, sink)
-            self._rx_gate[rx.name] = gate
+            self.connect(tap, chan, sink)
+            self._rx_gate[rx.name] = _OpenGate()
             self._rx_key[rx.name] = key
             self.py_blocks.append(sink)
             log.info("keyfob listener %s: %.4f MHz, %g kHz (%g kS/s)", rx.name, rx.frequency_hz / 1e6,
@@ -633,8 +695,8 @@ class MonitorFlowgraph(gr.top_block):
         self.spectrum.configure(fft_size, window)
 
     def _channel_filter(self, source, rx: ReceiverParams, center: float, samp_rate: float):
-        """Shift rx to baseband, low-pass and resample to OS_FACTOR × bandwidth.
-        Returns (output block, edges from the source to it)."""
+        """Shift rx to baseband, low-pass and resample to OS_FACTOR × bandwidth, fed from `source`
+        (a block or a (block, port) endpoint). Returns the output block."""
         target = rx.bw_hz * OS_FACTOR
         ratio = Fraction(int(samp_rate), int(target))
         taps = firdes.low_pass(1.0, samp_rate, rx.bw_hz * 0.55, rx.bw_hz * 0.2)
@@ -642,18 +704,20 @@ class MonitorFlowgraph(gr.top_block):
             xlate = filter.freq_xlating_fir_filter_ccc(ratio.numerator, taps, rx.frequency_hz - center, samp_rate)
             self._xlates.append([xlate, rx.frequency_hz, None])
             self._last_xlate = self._xlates[-1]
-            head, edges = xlate, [("s", source, 0, xlate, 0)]
+            self.connect(source, xlate)
+            head = xlate
         else:
             # e.g. 2.4 MS/s → 1 MS/s: shift/filter at full rate, then resample exactly
             xlate = filter.freq_xlating_fir_filter_ccc(1, taps, rx.frequency_hz - center, samp_rate)
             self._xlates.append([xlate, rx.frequency_hz, None])
             self._last_xlate = self._xlates[-1]
             resamp = filter.rational_resampler_ccc(interpolation=ratio.denominator, decimation=ratio.numerator)
-            head, edges = resamp, [("s", source, 0, xlate, 0), ("s", xlate, 0, resamp, 0)]
+            self.connect(source, xlate, resamp)
+            head = resamp
         log.info("filter %.4f MHz/%g kHz: offset %+.1f kHz, %s → %.0f S/s", rx.frequency_hz / 1e6, rx.bw_hz / 1e3,
                  (rx.frequency_hz - center) / 1e3,
                  f"decim {ratio.numerator}" if ratio.denominator == 1 else f"resample {ratio}", target)
-        return head, edges
+        return head
 
     def _rtl_source(self, sdr: SdrConfig, center: float):
         import osmosdr
