@@ -46,6 +46,12 @@ SPECTRUM_FFT_PER_S = 256
 # Meshtastic transmits 16 preamble symbols, but telling frame_sync to expect 8 makes it lock
 # after fewer clean up-chirps; in simulation at -5..-12 dB SNR this decoded 36/36 frames vs 33/36.
 RX_PREAMBLE_LEN = 8
+# Output buffer of the source, in samples (~130 ms at 2 MS/s). Every block reading the source
+# (spectrum tap, IQ tap and one gate per channel filter, open or closed) wakes up for each write
+# into this buffer, and with GNU Radio's default buffer that meant small writes, ~25 000 thread
+# wake-ups/s, and about half the process's CPU spent waking threads. Bigger writes cut the total
+# from ~1.95 to ~0.85 cores (7 of 61 decoders on). Measured: 64k ≈ 1.0, 256k ≈ 0.82, 1M ≈ 0.88.
+SOURCE_BUFFER_ITEMS = 1 << 18
 
 
 class SnrProbe(gr.sync_block):
@@ -357,6 +363,7 @@ class MonitorFlowgraph(gr.top_block):
             self._rtl = source
         self.center_hz = center
         self.sample_rate = samp_rate
+        source.set_min_output_buffer(0, SOURCE_BUFFER_ITEMS)   # fewer, bigger writes (see the constant)
 
         # Python blocks must stay referenced from Python, or they are freed while the
         # scheduler still runs them (segfault in block_executor)
