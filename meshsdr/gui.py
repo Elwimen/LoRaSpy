@@ -5,6 +5,7 @@ waterfall, a decoder tree with checkboxes and a packet log with a detail view.
 Palette follows btop's default theme, like the TUI.
 """
 
+import dataclasses
 import time
 
 import numpy as np
@@ -14,7 +15,8 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 from . import ui_settings
 from .bands import PROTOCOL_COLORS
 from .core import MonitorCore
-from .ui_settings import COLORMAPS, DETECTORS, FFT_SIZES, WINDOWS, UISettings
+from .ui_settings import (COLORMAPS, DETECTORS, DOWNSAMPLE_MODES, FFT_SIZES, GRID_ALPHAS, OPACITIES,
+                          TRACE_AVERAGES, WINDOWS, UISettings)
 
 BG, FG, DIV, TITLE, HI = "#0b0d10", "#cccccc", "#303030", "#eeeeee", "#b54040"
 BOX = {"spectrum": "#3d7b46", "decoders": "#8a882e", "packets": "#423ba5", "details": "#923535"}
@@ -47,6 +49,7 @@ class SettingsDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Spectrum & waterfall settings")
         self.on_apply = on_apply
+        self.base = settings
         form = QtWidgets.QFormLayout(self)
         self.fft = QtWidgets.QComboBox()
         self.fft.addItems([str(n) for n in FFT_SIZES])
@@ -116,7 +119,9 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow(buttons)
 
     def _apply(self):
-        self.on_apply(UISettings(
+        # replace() keeps the fields this dialog doesn't show (the right-click Plot Options)
+        self.on_apply(dataclasses.replace(
+            self.base,
             fft_size=int(self.fft.currentText()), window=self.win.currentText(),
             lines_per_second=self.lps.value(), history_s=self.hist.value(), detector=self.det.currentText(),
             spectrum_fps=self.fps.value(),
@@ -228,7 +233,6 @@ class MonitorWindow(QtWidgets.QMainWindow):
         glw.nextRow()
         self.spec_plot = glw.addPlot(row=1, col=0)
         self.spec_plot.setLabel("left", "dBFS")
-        self.spec_plot.showGrid(x=True, y=True, alpha=0.15)
         # SDR#-style trace: line with a gradient fill down to the bottom of the scale
         grad = QtGui.QLinearGradient(0, 0, 0, 1)
         grad.setCoordinateMode(QtGui.QGradient.CoordinateMode.ObjectMode)
@@ -238,9 +242,8 @@ class MonitorWindow(QtWidgets.QMainWindow):
                                               fillLevel=settings.spectrum_bottom_db)
         self.peak_curve = self.spec_plot.plot(pen=pg.mkPen((120, 120, 120, 120), width=1))
         self.spec_plot.setMouseEnabled(x=True, y=False)
-        # draw at screen resolution: peak-preserving downsampling, only the visible part
-        self.spec_plot.setDownsampling(auto=True, mode="peak")
-        self.spec_plot.setClipToView(True)
+        self.spec_plot.setClipToView(True)     # draw only the visible part (downsampling: Plot Options)
+        self._trace_avg = None                 # trace average state (linear power)
         glw.nextRow()
         self.wf_plot = glw.addPlot(row=2, col=0)
         self.wf_plot.setLabel("left", "seconds ago")
@@ -264,6 +267,8 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self.wf_plot.addItem(self.marker_scatter, ignoreBounds=True)
         self.marker_texts: list[pg.TextItem] = []
         self._add_overlays()
+        self._build_plot_menu()
+        self._apply_plot_options()
         self.boxes: dict[int, QtWidgets.QWidget] = {}
         self.boxes[1] = _box("¹spectrum · waterfall", BOX["spectrum"], glw)
         central.addWidget(self.boxes[1])
@@ -585,6 +590,81 @@ class MonitorWindow(QtWidgets.QMainWindow):
         for t, x in self.reg_labels:
             t.setPos(x, y)
 
+    # ------------------------------------------------------------------ plot options
+
+    def _build_plot_menu(self):
+        """Right-click "Plot Options", shared by the band strip, spectrum and waterfall. It replaces
+        pyqtgraph's generic submenu, whose entries only act on line curves (not the waterfall
+        image) and mostly don't fit dBFS data (FFT, log Y, dy/dx)."""
+        menu = QtWidgets.QMenu("Plot Options", self)
+        self._plot_actions: dict[str, dict] = {}
+
+        def choices(title: str, key: str, options: list[tuple[str, object]]):
+            sub = menu.addMenu(title)
+            group = QtGui.QActionGroup(sub)
+            acts = {}
+            for label, value in options:
+                act = sub.addAction(label)
+                act.setCheckable(True)
+                group.addAction(act)
+                act.triggered.connect(lambda _=False, k=key, v=value: self._set_plot_option(k, v))
+                acts[value] = act
+            self._plot_actions[key] = acts
+
+        choices("Trace average", "trace_average",
+                [("Off", 1)] + [(f"{n} frames", n) for n in TRACE_AVERAGES if n > 1])
+        choices("Grid", "grid_alpha", [(label, a) for label, a in GRID_ALPHAS.items()])
+        choices("Trace opacity", "trace_opacity", [(f"{round(o * 100)} %", o) for o in OPACITIES])
+        choices("Waterfall opacity", "waterfall_opacity", [(f"{round(o * 100)} %", o) for o in OPACITIES])
+        choices("Downsample trace", "downsample",
+                [({"peak": "Peak (keeps narrow signals)", "mean": "Mean", "off": "Off (every bin)"}[m], m)
+                 for m in DOWNSAMPLE_MODES])
+        points = menu.addAction("Points on trace")
+        points.setCheckable(True)
+        points.toggled.connect(lambda on: self._set_plot_option("trace_points", on))
+        self._points_action = points
+        self.plot_menu = menu
+        for plot in (self.band_plot, self.spec_plot, self.wf_plot):
+            plot.getContextMenus = lambda ev, m=menu: m     # in place of pyqtgraph's ctrlMenu
+
+    def _set_plot_option(self, key: str, value):
+        if getattr(self.settings, key) == value:
+            return
+        setattr(self.settings, key, value)
+        self.settings.validate()
+        self._apply_plot_options()
+        if self.settings_path:
+            ui_settings.save(self.settings_path, self.settings)
+
+    def _apply_plot_options(self):
+        st = self.settings
+        for plot in (self.spec_plot, self.wf_plot):
+            plot.showGrid(x=st.grid_alpha > 0, y=st.grid_alpha > 0, alpha=st.grid_alpha or None)
+        self.spec_curve.setOpacity(st.trace_opacity)
+        self.peak_curve.setOpacity(st.trace_opacity)
+        self.wf_img.setOpacity(st.waterfall_opacity)
+        if st.downsample == "off":
+            self.spec_plot.setDownsampling(ds=1, auto=False)
+        else:   # at screen resolution
+            self.spec_plot.setDownsampling(auto=True, mode=st.downsample)
+        if st.trace_points:
+            self.spec_curve.setSymbol("o")
+            self.spec_curve.setSymbolSize(4)
+            self.spec_curve.setSymbolPen(None)
+            self.spec_curve.setSymbolBrush("#77ca9b")
+        else:
+            self.spec_curve.setSymbol(None)
+        if st.trace_average == 1:
+            self._trace_avg = None
+        # tick the menu to match (blocked: these must not call _set_plot_option back)
+        for key, acts in self._plot_actions.items():
+            current = getattr(st, key)
+            for value, act in acts.items():
+                act.setChecked(value == current)
+        self._points_action.blockSignals(True)
+        self._points_action.setChecked(st.trace_points)
+        self._points_action.blockSignals(False)
+
     # ------------------------------------------------------------------ updates
 
     # ------------------------------------------------------------------ waterfall
@@ -711,7 +791,17 @@ class MonitorWindow(QtWidgets.QMainWindow):
         db = c.take_spectrum("trace", self.settings.detector.lower())
         if db is None or len(db) != len(self.freqs_mhz):
             return
-        self.spec_curve.setData(self.freqs_mhz, db)
+        n = self.settings.trace_average
+        if n > 1:
+            # exponential average over ~n frames, in linear power (averaging dB would bias low)
+            lin = np.power(10.0, db / 10.0)
+            if self._trace_avg is None or len(self._trace_avg) != len(lin):
+                self._trace_avg = lin
+            else:
+                self._trace_avg += (lin - self._trace_avg) / n
+            self.spec_curve.setData(self.freqs_mhz, 10.0 * np.log10(self._trace_avg))
+        else:
+            self.spec_curve.setData(self.freqs_mhz, db)
         if self.settings.peak_hold:
             now = time.time()
             decay = self.settings.peak_decay_db_s * (now - getattr(self, "_last_trace", now))
@@ -741,6 +831,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
         else:
             self.ceil = self.floor + new.level_range_db
         self._apply_spectrum_scale()
+        self._apply_plot_options()
         self.timer.setInterval(int(1000 / new.lines_per_second))
         self.trace_timer.setInterval(int(1000 / new.spectrum_fps))
         if self.settings_path:

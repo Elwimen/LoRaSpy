@@ -4,7 +4,8 @@ to the config). Edited from the GUI's Settings dialog; every field applies live.
 
 Spectrum model (as in SDRangel / SDR#): every sample goes through the FFT; each displayed
 spectrum frame / waterfall line shows the detector (peak or mean) over all FFTs since the
-previous one. No averaging across frames. Levels are dBFS (0 dBFS = full-scale sine).
+previous one. No averaging across frames, except the optional trace average (Plot Options).
+Levels are dBFS (0 dBFS = full-scale sine).
 """
 
 import json
@@ -18,6 +19,11 @@ DETECTORS = ["Peak", "Mean"]
 WINDOWS = ["Blackman-Harris", "Hann", "Hamming", "Blackman", "Nuttall", "Flat-top", "Rectangular"]
 FFT_SIZES = [256, 512, 1024, 2048, 4096, 8192]
 COLORMAPS = ["btop", "viridis", "inferno", "plasma", "magma", "turbo", "grey"]
+# GUI right-click "Plot Options" choices
+TRACE_AVERAGES = [1, 2, 4, 8, 16, 32]          # 1 = off
+GRID_ALPHAS = {"Off": 0.0, "Light": 0.15, "Strong": 0.4}
+OPACITIES = [1.0, 0.7, 0.4]
+DOWNSAMPLE_MODES = ["peak", "mean", "off"]
 
 
 @dataclass
@@ -37,6 +43,13 @@ class UISettings:
     colormap: str = "btop"
     peak_hold: bool = False
     peak_decay_db_s: float = 3.0
+    # right-click "Plot Options" (GUI)
+    trace_average: int = 1             # exponential average of the trace over ~N frames (linear power); 1 = off
+    grid_alpha: float = 0.15           # grid on spectrum and waterfall; 0 = off
+    trace_opacity: float = 1.0
+    waterfall_opacity: float = 1.0
+    trace_points: bool = False         # draw a point per plotted value (FFT bins when zoomed in)
+    downsample: str = "peak"           # trace drawn at screen resolution: peak / mean, or off (every bin)
 
     def validate(self) -> "UISettings":
         if self.fft_size not in FFT_SIZES:
@@ -55,6 +68,14 @@ class UISettings:
             self.spectrum_top_db = self.spectrum_bottom_db + 5
         if self.level_max_db <= self.level_min_db:
             self.level_max_db = self.level_min_db + 10
+        if self.trace_average not in TRACE_AVERAGES:
+            self.trace_average = 1
+        self.grid_alpha = min(max(float(self.grid_alpha), 0.0), 1.0)
+        self.trace_opacity = min(max(float(self.trace_opacity), 0.1), 1.0)
+        self.waterfall_opacity = min(max(float(self.waterfall_opacity), 0.1), 1.0)
+        self.trace_points = bool(self.trace_points)
+        if self.downsample not in DOWNSAMPLE_MODES:
+            self.downsample = "peak"
         return self
 
 
