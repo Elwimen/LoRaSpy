@@ -72,11 +72,12 @@ class MonitorCore:
         self.node_db = NodeDB(cfg.node_db_file, _static_public_keys(cfg))
         self.mc_db = MeshCoreDB(cfg.node_db_file.replace(".json", "") + "_meshcore.json"
                                 if cfg.node_db_file else None, cfg.meshcore_public_keys)
+        from .emax import EmaxDecoder
         from .keyfob import KeyfobDecoder
         from .trustedwireless import TrustedWirelessDecoder
         self.decoders = {"meshtastic": Decoder(cfg, self.node_db), "lorawan": LoRaWANDecoder(cfg),
                          "meshcore": MeshCoreDecoder(cfg, self.mc_db), "trustedwireless": TrustedWirelessDecoder(),
-                         "keyfob": KeyfobDecoder()}
+                         "keyfob": KeyfobDecoder(), "emax": EmaxDecoder()}
         self.formatter = Formatter("hextext", False, self.node_db, True, True)
         self.bands: list[Band] = receiver_bands(cfg.receivers)
         self.regulatory: list[Band] = regulatory_bands(cfg.region)

@@ -19,7 +19,7 @@ LORAWAN_SYNC_WORD = 0x34
 # MeshCore: RadioLib's RADIOLIB_SX126X_SYNC_WORD_PRIVATE (src/helpers/radiolib/Custom*.h)
 MESHCORE_SYNC_WORD = 0x12
 # protocols demodulated by our own 2-FSK receivers instead of a gr-lora_sdr chain
-FSK_PROTOCOLS = ("trustedwireless", "keyfob")
+FSK_PROTOCOLS = ("trustedwireless", "keyfob", "emax")
 
 
 def sync_word_symbols(sync_word: int, sf: int) -> list[int]:
@@ -142,6 +142,9 @@ class ReceiverParams:
         if self.protocol == "keyfob":
             return (f"{self.name} [keyfob]: {self.frequency_hz / 1e6:.4f} MHz, {self.bw_hz / 1e3:g} kHz channel, "
                     f"2-FSK 19.2 kBd Manchester (ID, button, counter; hopping code shown, not decrypted)")
+        if self.protocol == "emax":
+            return (f"{self.name} [emax]: {self.frequency_hz / 1e6:.4f} MHz, {self.bw_hz / 1e3:g} kHz channel, "
+                    f"2-FSK 11.1 kbit/s NRZ (Emax / Lidl weather sensors: temperature, humidity, wind, rain)")
         slot = f", slot {self.slot}" if self.slot is not None else ""
         iq = ", inverted IQ" if self.invert_iq else ""
         return (f"{self.name} [{self.protocol}]: {self.frequency_hz / 1e6:.4f} MHz, BW {self.bw_hz / 1e3:g} kHz, "
@@ -306,7 +309,9 @@ def resolve_receivers(region_name: str, spec: dict) -> list[ReceiverParams]:
         return resolve_trustedwireless(spec)
     if proto in ("keyfob", "fob"):
         return resolve_keyfob(spec)
-    raise ValueError(f"Unknown protocol '{proto}' (meshtastic, lorawan, meshcore, trustedwireless, keyfob)")
+    if proto in ("emax", "weather", "lidl"):
+        return resolve_emax(spec)
+    raise ValueError(f"Unknown protocol '{proto}' (meshtastic, lorawan, meshcore, trustedwireless, keyfob, emax)")
 
 
 # 2-FSK hopping telemetry networks in the 869.40–869.65 MHz sub-band (e.g. Phoenix Contact
@@ -339,15 +344,30 @@ KEYFOB_FREQUENCY_HZ = 433.92e6
 KEYFOB_BW_HZ = 150_000          # ±42 kHz deviation at 19.2 kBd, plus the fob's crystal tolerance
 
 
-def resolve_keyfob(spec: dict) -> list[ReceiverParams]:
-    """{"protocol": "keyfob"} → one listener on 433.92 MHz for the 2-FSK fob in keyfob.py.
-    Options: frequency_hz, frequency_offset_hz, bandwidth_hz, name."""
+def _resolve_433(spec: dict, protocol: str, freq: float, bw: int, label: str) -> list[ReceiverParams]:
+    """One 433 MHz FSK listener. Options: frequency_hz, frequency_offset_hz, bandwidth_hz, name."""
     try:
-        f = float(spec.get("frequency_hz", KEYFOB_FREQUENCY_HZ)) + float(spec.get("frequency_offset_hz", 0))
-        bw = int(spec.get("bandwidth_hz", KEYFOB_BW_HZ))
+        f = float(spec.get("frequency_hz", freq)) + float(spec.get("frequency_offset_hz", 0))
+        bw = int(spec.get("bandwidth_hz", bw))
     except (TypeError, ValueError):
-        raise ValueError(f"keyfob receiver {spec!r}: frequency_hz / bandwidth_hz must be numbers") from None
+        raise ValueError(f"{protocol} receiver {spec!r}: frequency_hz / bandwidth_hz must be numbers") from None
     if not 100_000 <= bw <= 400_000:
-        raise ValueError(f"keyfob: bandwidth_hz {bw} outside 100–400 kHz")
-    return [ReceiverParams(name=spec.get("name", f"Keyfob {f / 1e6:.2f}"), frequency_hz=f, bw_hz=bw, sf=0, cr=0,
-                           protocol="keyfob", sync_word=0)]
+        raise ValueError(f"{protocol}: bandwidth_hz {bw} outside 100–400 kHz")
+    return [ReceiverParams(name=spec.get("name", f"{label} {f / 1e6:.2f}"), frequency_hz=f, bw_hz=bw, sf=0, cr=0,
+                           protocol=protocol, sync_word=0)]
+
+
+def resolve_keyfob(spec: dict) -> list[ReceiverParams]:
+    """{"protocol": "keyfob"} → one listener on 433.92 MHz for the 2-FSK fob in keyfob.py."""
+    return _resolve_433(spec, "keyfob", KEYFOB_FREQUENCY_HZ, KEYFOB_BW_HZ, "Keyfob")
+
+
+# --------------------------------------------------------------------------- 433 MHz Emax weather sensors
+
+EMAX_FREQUENCY_HZ = 433.92e6
+EMAX_BW_HZ = 150_000            # ±33 kHz deviation at 11.1 kbit/s, plus the sensor's crystal tolerance
+
+
+def resolve_emax(spec: dict) -> list[ReceiverParams]:
+    """{"protocol": "emax"} → one listener on 433.92 MHz for Emax / Lidl weather sensors (emax.py)."""
+    return _resolve_433(spec, "emax", EMAX_FREQUENCY_HZ, EMAX_BW_HZ, "Weather")

@@ -183,6 +183,7 @@ examples:
   loraspy.py decoder add protocol=lorawan frequency_hz=868.8M spreading_factors=[9,12]
   loraspy.py decoder add protocol=trustedwireless offset_khz=-15 name=B
   loraspy.py decoder add protocol=keyfob             433.92 MHz key fob (tune there: loraspy.py tune 433.8M)
+  loraspy.py decoder add protocol=emax               433.92 MHz Emax / Lidl weather station (same tuning)
   loraspy.py decoder set LongFast sf=12 frequency=869.5M    change parameters
   loraspy.py decoder reset LongFast                 back to its config.jsonc parameters
   loraspy.py decoder remove LF-slot3                remove a decoder (a config one is hidden; reset-all restores it)
@@ -742,7 +743,7 @@ def cmd_decoder(args) -> int:
         if args.action == "list":
             for d in core.decoder_list():
                 mark = "+" if d["origin"] == "added" else "*" if d["overridden"] else " "
-                lora = f"{d['bw_hz'] / 1e3:5g} kHz 2-FSK" if d["protocol"] == "keyfob" else \
+                lora = f"{d['bw_hz'] / 1e3:5g} kHz 2-FSK" if d["protocol"] in ("keyfob", "emax") else \
                     "" if d["protocol"] == "trustedwireless" else \
                     f"{d['bw_hz'] / 1e3:5g} kHz SF{d['sf']:<2} 4/{d['cr']} sync 0x{d['sync_word']:02X}" + \
                     (" IQ-inv" if d["invert_iq"] else "")

@@ -84,6 +84,10 @@ def comment_for(pkt) -> str:
                   counter="" if pkt.counter is None else pkt.counter, hop=pkt.hop,
                   check="" if pkt.counter is None else "ok" if pkt.checksum_ok else "bad",
                   replay=1 if pkt.replay else "")
+    elif pkt.protocol == "emax":
+        kv.update(station=pkt.station, model=pkt.model, id=pkt.device_id, channel=pkt.channel, type=pkt.kind,
+                  counter="" if pkt.counter is None else pkt.counter, check="ok" if pkt.checksum_ok else "bad",
+                  **{k: v for k, v in pkt.values.items() if k != "temperature_F"})
     elif pkt.protocol == "lorawan":
         if pkt.plaintext is not None:
             kv["plain"] = pkt.plaintext.hex()

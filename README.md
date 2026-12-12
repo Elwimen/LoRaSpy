@@ -363,6 +363,35 @@ counter and its step since that fob's last press (gaps = missed presses), the ho
 counter and hopping code received a second time is flagged as a possible **replay**. The
 receiver costs about a quarter of a CPU core.
 
+## 433 MHz weather station (Emax / Lidl)
+
+A receiver for **Emax-protocol weather sensors** on 433.92 MHz: the Lidl TRONIC / Auriol
+HG11911 multisensor and other Emax rebrands (rtl_433 decoder 215, `src/devices/emax.c`, whose
+layout and scaling this follows). 2-FSK NRZ, 90 µs per bit, about ±33 kHz deviation; the station
+sends every ~30 s, several copies of one frame per transmission. After the sync word `CA CA 54`:
+
+| Byte | Field |
+|---|---|
+| 1 | kind (high nibble: 0 = rain/wind station, else temperature/humidity sensor), channel (low nibble) |
+| 2–3 | 12-bit ID; byte 3 bit 3 = battery low, bit 2 = pairing button |
+| 4–5 | temperature, °F × 10 + 900 (12 bits) |
+| 6 | humidity, % |
+| 7–8, 9–10, 11–12 | average wind (0.2 km/h steps), direction (°), rain total (0.2 mm steps); each byte sent +1 |
+| 16 | gust × 1.5 km/h (models with byte 29 = `0x16`); UV/light in bytes 13–15 when byte 29 = `0x17` |
+| 30 | counter, +1 per transmission |
+| 31 | sum of bytes 0–30, mod 256 |
+
+```jsonc
+{ "protocol": "emax" }                                 // 433.92 MHz, 150 kHz channel ("weather" works too)
+{ "protocol": "emax", "frequency_hz": 433.90e6 }       // or another frequency
+```
+
+Tuning is as for the key fob (above): 433 MHz needs its own config or `loraspy.py tune 433.8M`.
+Both 433 MHz receivers can run at once. Each transmission is **one** frame: station (W1, W2, …
+by kind, channel and ID), model, temperature (°C and °F), humidity, wind, gust, direction, rain
+total and rain since LoRaSpy started, battery, the counter and its step (gaps = missed
+transmissions), and how many copies passed the checksum. Both tone polarities are tried.
+
 ## IQ recordings
 
 `loraspy.py record` saves raw IQ samples, for looking at signals LoRaSpy doesn't decode

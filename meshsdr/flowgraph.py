@@ -437,7 +437,7 @@ class MonitorFlowgraph(gr.top_block):
             if rx.protocol not in FSK_PROTOCOLS:
                 by_key.setdefault((rx.frequency_hz, rx.bw_hz), []).append(rx)
         fsk_rxs = [rx for rx in receivers if rx.protocol == "trustedwireless"]
-        fob_rxs = [rx for rx in receivers if rx.protocol == "keyfob"]
+        fob_rxs = [rx for rx in receivers if rx.protocol in ("keyfob", "emax")]
         n_src = len(by_key) + (1 if fsk_rxs else 0) + len(fob_rxs)
         self._src_fanout = Fanout("source_fanout", n_src) if n_src else None
         self._src_ports = iter(range(n_src))
@@ -581,11 +581,13 @@ class MonitorFlowgraph(gr.top_block):
                  len(rxs), mid / 1e6, rate_w / 1e3, rate_w / decim_c / 1e3)
 
     def _build_keyfob(self, rxs, center, samp_rate, on_frame):
-        """433 MHz key fobs (keyfob_rx): one C++ channel filter per receiver down to ~250 kS/s
-        (13 samples per 19.2 kBd symbol) feeding a Python burst demodulator. Its source-fanout
-        output is its only gate (one receiver per filter)."""
+        """433 MHz key fobs (keyfob_rx) and Emax weather sensors (emax_rx): one C++ channel filter
+        per receiver down to ~250 kS/s (13 samples per 19.2 kBd fob symbol, 22.5 per 11.1 kbit/s
+        weather bit) feeding a Python burst demodulator. Its source-fanout output is its only gate
+        (one receiver per filter)."""
         if not rxs:
             return
+        from .emax_rx import EmaxSink
         from .keyfob_rx import KeyfobSink
 
         decim = max(1, int(round(samp_rate / 250e3)))
@@ -595,17 +597,18 @@ class MonitorFlowgraph(gr.top_block):
             fgate, tap = self._source_gate()
             chan = filter.freq_xlating_fir_filter_ccc(decim, taps, rx.frequency_hz - center, samp_rate)
             self._xlates.append([chan, rx.frequency_hz, None])
-            key = ("keyfob", rx.name)
+            key = (rx.protocol, rx.name)
             self._filter_gate[key] = fgate
             self._groups[key] = {"entry": self._xlates[-1], "names": [rx.name], "bw": rx.bw_hz,
                                  "protocol": rx.protocol, "configured": rx.frequency_hz, "window": None}
             self._rx_group[rx.name] = key
-            sink = KeyfobSink(rx, rate, on_frame, self.rssi_offset, self.spectrum)
+            sink = {"keyfob": KeyfobSink, "emax": EmaxSink}[rx.protocol](rx, rate, on_frame, self.rssi_offset,
+                                                                          self.spectrum)
             self.connect(tap, chan, sink)
             self._rx_gate[rx.name] = _OpenGate()
             self._rx_key[rx.name] = key
             self.py_blocks.append(sink)
-            log.info("keyfob listener %s: %.4f MHz, %g kHz (%g kS/s)", rx.name, rx.frequency_hz / 1e6,
+            log.info("%s listener %s: %.4f MHz, %g kHz (%g kS/s)", rx.protocol, rx.name, rx.frequency_hz / 1e6,
                      rx.bw_hz / 1e3, rate / 1e3)
 
     def _apply_gates(self):

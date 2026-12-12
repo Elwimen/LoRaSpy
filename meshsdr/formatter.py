@@ -83,7 +83,7 @@ class Formatter:
     def wants(self, pkt) -> bool:
         if not pkt.frame.crc_ok:
             return self.show_crc_errors
-        if pkt.protocol in ("lorawan", "trustedwireless", "keyfob"):
+        if pkt.protocol in ("lorawan", "trustedwireless", "keyfob", "emax"):
             return True  # headers are always readable; payload decryption is optional / impossible
         if not pkt.decrypted:
             return self.show_undecrypted
@@ -99,9 +99,10 @@ class Formatter:
         snr = f"  {snr}" if snr else ""
         proto = self.c(BOLD, {"meshtastic": "Meshtastic", "lorawan": "LoRaWAN", "meshcore": "MeshCore",
                               "trustedwireless": "Trusted Wireless (2-FSK)",
-                              "keyfob": "Key fob (2-FSK)"}[pkt.protocol])
+                              "keyfob": "Key fob (2-FSK)", "emax": "Weather sensor (2-FSK)"}[pkt.protocol])
         iq = ", inverted IQ" if f.invert_iq else ""
-        mod = {"trustedwireless": "2-FSK ~10 kBd", "keyfob": "2-FSK 19.2 kBd"}.get(pkt.protocol) or \
+        mod = {"trustedwireless": "2-FSK ~10 kBd", "keyfob": "2-FSK 19.2 kBd",
+               "emax": "2-FSK 11.1 kbit/s"}.get(pkt.protocol) or \
             f"SF{f.sf}/{f.bw_hz / 1e3:g}k{iq}"
         lines.append(f"{proto}  {ts}   Receiver: {f.receiver} ({f.frequency_hz / 1e6:.4f} MHz, {mod}){snr}")
         if not f.crc_ok:
@@ -111,11 +112,12 @@ class Formatter:
 
         body, hex_extra = {"meshtastic": self._meshtastic, "lorawan": self._lorawan,
                            "meshcore": self._meshcore, "trustedwireless": self._tw,
-                           "keyfob": self._keyfob}[pkt.protocol](pkt)
+                           "keyfob": self._keyfob, "emax": self._emax}[pkt.protocol](pkt)
         lines += body
         if self.fmt in ("hex", "hextext"):
             lines.append("─" * WIDTH)
-            title = {"trustedwireless": "Bits after the sync word, packed", "keyfob": "Packet"}.get(pkt.protocol,
+            title = {"trustedwireless": "Bits after the sync word, packed", "keyfob": "Packet",
+                     "emax": "Frame after the sync word"}.get(pkt.protocol,
                                                                                                     "LoRa frame")
             lines.append(f"{title} ({len(f.data)} bytes):")
             lines.append(hex_dump(f.data, use_color=self.colored))
@@ -244,6 +246,36 @@ class Formatter:
             lines.append(self.c(RED if pkt.replay else YELLOW, n))
         if self.fmt in ("text", "hextext") and pkt.counter is not None:
             lines.append(self.c(DIM, "The hopping code changes every press and looks encrypted: shown, not decoded."))
+        return lines, []
+
+    def _emax(self, pkt):
+        f, v = pkt.frame, pkt.values
+        ident = "—" if pkt.device_id is None else f"ID {pkt.device_id} (0x{pkt.device_id:03x}), channel {pkt.channel}"
+        batt = "" if pkt.battery_ok is None else "   Battery: " + ("ok" if pkt.battery_ok else self.c(RED, "LOW"))
+        lines = [f"Station: {self.c(BOLD, pkt.station or '?')} {pkt.model}   {ident}{batt}"]
+        if "temperature_C" in v:
+            temp, hum = f"{v['temperature_C']:.1f} °C", f"{v['humidity']} %"
+            lines.append(f"Temperature: {self.c(BOLD, temp)} ({v['temperature_F']:.1f} °F)   "
+                         f"Humidity: {self.c(BOLD, hum)}")
+        if "wind_avg_km_h" in v:
+            gust = f", gust {v['wind_max_km_h']:.1f}" if "wind_max_km_h" in v else ""
+            lines.append(f"Wind: {v['wind_avg_km_h']:.1f} km/h{gust} from {v['wind_dir_deg']}°   "
+                         f"Rain: {v['rain_mm']:.1f} mm total ({v.get('rain_since_start_mm', 0):+.1f} mm since start)")
+        if "uvi" in v:
+            lines.append(f"UV index: {v['uvi']}   Light: {v['light_lux']} lux")
+        counter = "—" if pkt.counter is None else str(pkt.counter)
+        if pkt.counter_step is not None:
+            counter += f" (+{pkt.counter_step})"
+        carrier = f", carrier {f.freq_offset_hz / 1e3:+.1f} kHz" if f.freq_offset_hz is not None else ""
+        m = f.meta
+        lines.append(f"Counter: {counter}   Checksum: {'ok' if pkt.checksum_ok else self.c(RED, 'BAD')}   "
+                     f"Copies: {m.get('copies', 0)}"
+                     + (f" (+{m['copies_bad']} corrupted)" if m.get("copies_bad") else "")
+                     + (f", {f.duration_ms:.0f} ms" if f.duration_ms is not None else "") + carrier)
+        if pkt.error:
+            lines.append(self.c(RED, pkt.error))
+        for n in pkt.notes:
+            lines.append(self.c(YELLOW, n))
         return lines, []
 
     def _meshcore(self, pkt):
@@ -446,6 +478,13 @@ class Formatter:
                         "packets": f.meta, "duration_ms": f.duration_ms, "freq_offset_hz": f.freq_offset_hz,
                         "notes": pkt.notes, "error": pkt.error, "decrypted": False})
             return json.dumps(rec, ensure_ascii=False)
+        if pkt.protocol == "emax":
+            rec.update({"type": pkt.kind, "model": pkt.model, "station": pkt.station, "id": pkt.device_id,
+                        "channel": pkt.channel, "battery_ok": pkt.battery_ok, "pairing": pkt.pairing,
+                        "counter": pkt.counter, "counter_step": pkt.counter_step, **pkt.values,
+                        "checksum_ok": pkt.checksum_ok, "copies": f.meta, "duration_ms": f.duration_ms,
+                        "freq_offset_hz": f.freq_offset_hz, "notes": pkt.notes, "error": pkt.error})
+            return json.dumps(rec, ensure_ascii=False)
         if pkt.protocol == "meshcore":
             rec.update({"type": pkt.kind, "route": pkt.route, "path": [h.hex() for h in pkt.path],
                         "channel": pkt.channel, "identity": pkt.identity, "decrypted": pkt.decrypted,
@@ -549,6 +588,25 @@ def summarize(pkt, node_db: NodeDB | None = None) -> dict:
                                              f"{pkt.frame.duration_ms:.0f} ms" if pkt.frame.duration_ms else "",
                                              "REPLAY?" if pkt.replay else "") if x)
         out["ok"] = pkt.checksum_ok or pkt.counter is None
+        return out
+    if pkt.protocol == "emax":
+        v = pkt.values
+        out["kind"] = "WX" if pkt.kind == "station" else "WX sensor" if pkt.kind == "sensor" else "WX ?"
+        out["src"] = f"{pkt.station} · {pkt.device_id}" if pkt.station else str(pkt.device_id or "")
+        out["dst"] = pkt.model
+        parts = []
+        if "temperature_C" in v:
+            parts += [f"{v['temperature_C']:.1f} °C", f"{v['humidity']} %"]
+        if "wind_avg_km_h" in v:
+            parts.append(f"wind {v['wind_avg_km_h']:g}" + (f"/{v['wind_max_km_h']:g}" if "wind_max_km_h" in v else "")
+                         + f" km/h {v['wind_dir_deg']}°")
+            parts.append(f"rain {v['rain_mm']:g} mm")
+        if "uvi" in v:
+            parts.append(f"UV {v['uvi']} · {v['light_lux']} lx")
+        if pkt.battery_ok is False:
+            parts.append("BATTERY LOW")
+        out["text"] = " · ".join(parts) or (pkt.error or "")
+        out["ok"] = pkt.checksum_ok
         return out
     if pkt.protocol == "meshcore":
         fl = pkt.fields

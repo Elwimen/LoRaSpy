@@ -14,6 +14,7 @@ PROTOCOL_COLORS = {  # (r, g, b); also used by the TUI
     "meshcore": (255, 170, 64),      # orange
     "trustedwireless": (190, 130, 255),  # purple
     "keyfob": (255, 110, 170),       # pink
+    "emax": (80, 210, 200),          # teal
     "regulatory": (120, 120, 140),   # grey
 }
 
@@ -73,6 +74,8 @@ def receiver_bands(receivers: list[ReceiverParams]) -> list[Band]:
             b.label, b.detail = "TW", f"{fm:.3f} MHz, 2-FSK hop channel (encrypted)"
         elif proto == "keyfob":
             b.label, b.detail = "Fob", f"{fm:.3f} MHz, 2-FSK key fob ({', '.join(b.receivers)})"
+        elif proto == "emax":
+            b.label, b.detail = "Wx", f"{fm:.3f} MHz, 2-FSK weather sensors ({', '.join(b.receivers)})"
         else:
             b.label, b.detail = f"Meshtastic {kbw}", ", ".join(b.receivers)
     return sorted(groups.values(), key=lambda b: (b.start_hz, b.protocol))

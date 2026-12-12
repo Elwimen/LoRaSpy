@@ -41,7 +41,8 @@ BTOP = {
 GRADIENT = [(0x77, 0xca, 0x9b), (0xcb, 0xc0, 0x6c), (0xdc, 0x4c, 0x4c)]           # btop cpu gradient
 WATERFALL = [(0x05, 0x07, 0x10), (0x12, 0x2a, 0x55), (0x3d, 0x7b, 0x46), (0xcb, 0xc0, 0x6c), (0xdc, 0x4c, 0x4c)]
 BARS = " ▁▂▃▄▅▆▇█"
-PROTO_SHORT = {"meshtastic": "MT", "lorawan": "LW", "meshcore": "MC", "trustedwireless": "TW", "keyfob": "KF"}
+PROTO_SHORT = {"meshtastic": "MT", "lorawan": "LW", "meshcore": "MC", "trustedwireless": "TW", "keyfob": "KF",
+               "emax": "WX"}
 
 
 def _grad(stops, x: float) -> str:
@@ -403,7 +404,7 @@ class MonitorTUI(App):
         dec = self.query_one("#decoders", DataTable)
         dec.clear()
         self._decoder_sig = {}                                  # name → last drawn row
-        order = {"meshtastic": 0, "meshcore": 1, "lorawan": 2, "trustedwireless": 3, "keyfob": 4}
+        order = {"meshtastic": 0, "meshcore": 1, "lorawan": 2, "trustedwireless": 3, "keyfob": 4, "emax": 5}
         for rx in sorted(self.core.cfg.receivers, key=lambda r: order.get(r.protocol, 9)):
             if rx.name in self.core.stats:
                 dec.add_row(*self._decoder_row(rx.name), key=rx.name)

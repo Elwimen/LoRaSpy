@@ -76,6 +76,9 @@
     // button, press counter and hopping code; flags repeated codes. 433 MHz doesn't fit in one
     // tuner window with 868 MHz: use a config of its own, or tune there (README "433 MHz key fob").
     // { "protocol": "keyfob" },
+    // 433.92 MHz Emax weather sensors (Lidl TRONIC / Auriol HG11911 and other rebrands, rtl_433 #215):
+    // temperature, humidity, wind, gust, direction, rain, battery. Same tuning note as the key fob.
+    // { "protocol": "emax" },
   ],
 
   // ---------------------------------------------------------------- Meshtastic keys

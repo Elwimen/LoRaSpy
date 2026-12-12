@@ -11,11 +11,11 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from . import config as C
 from .gui_dial import FrequencyDial
-from .radio import (FSK_PROTOCOLS, KEYFOB_FREQUENCY_HZ, LORAWAN_PLANS, LORAWAN_SYNC_WORD, MESHCORE_PRESETS,
-                    MESHCORE_SYNC_WORD, MESHTASTIC_SYNC_WORD, PRESETS, REGIONS)
+from .radio import (EMAX_FREQUENCY_HZ, FSK_PROTOCOLS, KEYFOB_FREQUENCY_HZ, LORAWAN_PLANS, LORAWAN_SYNC_WORD,
+                    MESHCORE_PRESETS, MESHCORE_SYNC_WORD, MESHTASTIC_SYNC_WORD, PRESETS, REGIONS)
 
 PROTO_NAME = {"meshtastic": "Meshtastic", "lorawan": "LoRaWAN", "meshcore": "MeshCore",
-              "trustedwireless": "Trusted Wireless", "keyfob": "Key fob 433"}
+              "trustedwireless": "Trusted Wireless", "keyfob": "Key fob 433", "emax": "Weather 433"}
 BANDWIDTHS = [62_500, 125_000, 250_000, 500_000]
 DEFAULT_SYNC = {"meshtastic": MESHTASTIC_SYNC_WORD, "lorawan": LORAWAN_SYNC_WORD, "meshcore": MESHCORE_SYNC_WORD}
 NOTE_STYLE = "color: #8a8a8a;"
@@ -214,7 +214,7 @@ class AddDecoderDialog(QtWidgets.QDialog):
         self.form = form = QtWidgets.QFormLayout()
         lay.addLayout(form)
         self.proto = QtWidgets.QComboBox()
-        for p in ("meshtastic", "meshcore", "lorawan", "trustedwireless", "keyfob"):
+        for p in ("meshtastic", "meshcore", "lorawan", "trustedwireless", "keyfob", "emax"):
             self.proto.addItem(PROTO_NAME[p], p)
         form.addRow("Protocol", self.proto)
         self.preset = QtWidgets.QComboBox()
@@ -325,8 +325,8 @@ class AddDecoderDialog(QtWidgets.QDialog):
             self.dial.setValue(f)
         elif p == "lorawan":
             self.lora.load(125_000, 7, 5, LORAWAN_SYNC_WORD, False)
-        elif p == "keyfob":
-            self.dial.setValue(KEYFOB_FREQUENCY_HZ)
+        elif p in ("keyfob", "emax"):
+            self.dial.setValue(KEYFOB_FREQUENCY_HZ if p == "keyfob" else EMAX_FREQUENCY_HZ)
         elif custom:
             self.lora.sync.setText(f"0x{DEFAULT_SYNC.get(p, 0x12):02X}")
         plan = p == "lorawan" and not custom
@@ -334,7 +334,7 @@ class AddDecoderDialog(QtWidgets.QDialog):
         if p == "lorawan" and custom:
             self.lora.sf.setEnabled(True)
         # frequency: optional for Meshtastic (slot from the region), required for custom/single channels
-        need = (custom and p in ("meshcore", "lorawan")) or p == "keyfob"
+        need = (custom and p in ("meshcore", "lorawan")) or p in ("keyfob", "emax")
         self.set_freq.setVisible(p == "meshtastic")
         self.set_freq.setChecked(need or (self.set_freq.isChecked() and p == "meshtastic"))
         self.dial.setEnabled(need or (p == "meshtastic" and self.set_freq.isChecked()))
@@ -370,7 +370,7 @@ class AddDecoderDialog(QtWidgets.QDialog):
             else:
                 s.update(frequency_hz=self.dial.value(), bandwidth_hz=lv["bw_hz"], spreading_factors=[lv["sf"]],
                          downlink=lv["invert_iq"])
-        elif p == "keyfob":
+        elif p in ("keyfob", "emax"):
             s["frequency_hz"] = self.dial.value()
         else:
             if self.offset.value():
