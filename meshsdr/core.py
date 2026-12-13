@@ -63,12 +63,81 @@ class Event:
     received: float = field(default_factory=time.time)
 
 
+class NullFlowgraph:
+    """Stands in for MonitorFlowgraph when there is no RTL-SDR (MonitorCore(no_sdr=True)): the
+    decoders still run, on frames injected by other sources (the T3-S3's SX1262). No GNU Radio."""
+
+    class _Spectrum:
+        active = False
+
+        def nitems_read(self, _port):
+            return 0
+
+        def adc_stats(self) -> dict:
+            return {}
+
+    class _Tap:
+        def add(self, job):
+            raise ValueError("no SDR: nothing to record IQ from")
+
+        def stop_all(self, reason: str = ""):
+            pass
+
+    def __init__(self, receivers, sdr):
+        self._topo_lock = threading.Lock()
+        self.running = False
+        self._rtl = None
+        self.in_range: set[str] = set()
+        self.center_hz = float(sdr.center_frequency_hz or (receivers[0].frequency_hz if receivers else 868e6))
+        self.sample_rate = float(sdr.sample_rate)
+        self.spectrum = self._Spectrum()
+        self.iq_tap = self._Tap()
+        self.spectrum_window_gain = 1.0
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def wait(self):
+        pass
+
+    def close(self):
+        pass
+
+    def set_enabled(self, names):
+        pass
+
+    def set_center(self, hz):
+        raise ValueError("no SDR to tune")
+
+    def channels(self) -> list:
+        return []
+
+    def set_channel_frequency(self, receiver, hz):
+        raise ValueError("no SDR: channels can't be moved")
+
+    def gain_info(self) -> dict:
+        return {"supported": False}
+
+    def set_gain(self, value):
+        raise ValueError("no SDR")
+
+    def rebuild_spectrum(self, fft_size, window):
+        pass
+
+    def set_spectrum_active(self, on):
+        pass
+
+
 class MonitorCore:
     def __init__(self, cfg: Config, *, iq_file: str | None = None, iq_format: str = "cu8",
                  iq_center_hz: float | None = None, soft_decoding: bool = True,
                  fft_size: int = 1024, realtime: bool = False, iq_loop: bool = False, history: int = 2000,
-                 spectrum_window: str = "Blackman-Harris"):
+                 spectrum_window: str = "Blackman-Harris", no_sdr: bool = False):
         self.cfg = cfg
+        self.no_sdr = no_sdr      # no RTL-SDR: decoders only, fed by inject_frame (e.g. the SX1262)
         self.node_db = NodeDB(cfg.node_db_file, _static_public_keys(cfg))
         self.mc_db = MeshCoreDB(cfg.node_db_file.replace(".json", "") + "_meshcore.json"
                                 if cfg.node_db_file else None, cfg.meshcore_public_keys)
@@ -106,17 +175,20 @@ class MonitorCore:
         self._reconf_lock = threading.Lock()
         self.server = None    # meshsdr.server.Server when this core is shared
 
-        from .flowgraph import MonitorFlowgraph
-
         self._fg_args = dict(iq_file=iq_file, iq_format=iq_format, iq_center_hz=iq_center_hz,
                              soft_decoding=soft_decoding, realtime=realtime, iq_loop=iq_loop)
         self._rebuilding = False
         self.receivers_version = 0
         self.on_rebuild = []  # fn(), after the decoder set changed (flowgraph rebuilt)
-        self.tb = MonitorFlowgraph(cfg.receivers, cfg.sdr, self._frames.put, iq_file=iq_file, iq_format=iq_format,
-                                   iq_center_hz=iq_center_hz, soft_decoding=soft_decoding,
-                                   on_spectrum=self._on_spectrum, fft_size=fft_size,
-                                   realtime=realtime, iq_loop=iq_loop, spectrum_window=spectrum_window)
+        if no_sdr:
+            self.tb = NullFlowgraph(cfg.receivers, cfg.sdr)
+        else:
+            from .flowgraph import MonitorFlowgraph
+
+            self.tb = MonitorFlowgraph(cfg.receivers, cfg.sdr, self._frames.put, iq_file=iq_file,
+                                       iq_format=iq_format, iq_center_hz=iq_center_hz, soft_decoding=soft_decoding,
+                                       on_spectrum=self._on_spectrum, fft_size=fft_size,
+                                       realtime=realtime, iq_loop=iq_loop, spectrum_window=spectrum_window)
         self.center_hz = self.tb.center_hz
         self.sample_rate = self.tb.sample_rate
         self.fft_size = fft_size
@@ -152,7 +224,7 @@ class MonitorCore:
         Restart the flowgraph when the source stops delivering samples for STALL_S (e.g. a USB
         hiccup of a live SDR). A finite IQ file legitimately stops, so it isn't watched.
         """
-        if self._finite:
+        if self._finite or self.no_sdr:
             return
         last, since = None, time.time()
         while not self._stop.wait(0.5):
@@ -410,7 +482,6 @@ class MonitorCore:
         import gc
 
         from .config import ConfigError, load_config
-        from .flowgraph import MonitorFlowgraph
 
         try:
             fresh = load_config(self.cfg.source_path)
@@ -436,6 +507,10 @@ class MonitorCore:
                 args = self._fg_args
 
                 def build(receivers):
+                    if self.no_sdr:
+                        return NullFlowgraph(receivers, sdr)
+                    from .flowgraph import MonitorFlowgraph
+
                     for attempt in range(10):         # libusb may need a moment to let go
                         try:
                             return MonitorFlowgraph(receivers, sdr, self._frames.put, on_spectrum=self._on_spectrum,
@@ -656,6 +731,10 @@ class MonitorCore:
                 cb(ev)
             except Exception:
                 log.exception("packet callback failed")
+
+    def inject_frame(self, frame: RxFrame):
+        """A frame demodulated elsewhere (the T3-S3's SX1262): decoded like the RTL-SDR's own."""
+        self._frames.put(frame)
 
     def drain_events(self, limit: int = 500) -> list[Event]:
         out = []
