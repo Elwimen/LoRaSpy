@@ -144,6 +144,23 @@
   // to <name>_meshcore.json next to it. null disables.
   "node_db_file": "nodes.json",
 
+  // Optional 2.4 GHz spectrum + waterfall from an ESP32 running ESP-SDR (GUI/TUI only; README
+  // "2.4 GHz spectrum"). Leave port empty for none; --esp-sdr PORT overrides it.
+  "esp_sdr": {
+    "port": "",                 // e.g. "/dev/serial/by-id/usb-Espressif_…-if00", or "auto"
+    "center_mhz": 2442,
+    "span_mhz": 120,            // whole 60 MHz tiles; wider = retune-and-stitch, fewer rows/s
+    "gain": "auto",             // "auto" = hardware AGC, or a PHY gain-table index (not dB)
+    "fft_bins": 1024,           // 256–2048
+    "detector": "peak",         // peak (max-hold, good for bursty Wi-Fi/BLE) or mean
+    // LilyGO T3-S3 (T3_UI firmware): SX1262 sub-GHz RSSI sweeps on the same port, a third pane
+    "sx_enabled": null,         // null = when the firmware has it; false = never
+    "sx_center_mhz": 868.0,
+    "sx_span_mhz": 10,          // 150–960 MHz overall
+    "sx_rbw_khz": 0,            // 0 = auto (~128 points per sweep); else an SX1262 filter, e.g. 117.3, 23.4
+    "sx_rx": "",                // let the SX1262 demodulate this decoder's channel, e.g. "LongFast" (= --sx-rx)
+  },
+
   "output": {
     "format": "text",           // text | hex | hextext
     "colored": true,

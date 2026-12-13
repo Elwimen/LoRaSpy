@@ -117,6 +117,23 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--gui", action="store_true", help="Qt window: spectrum + waterfall with band overlays")
     ui_grp.add_argument("--fft-size", type=int, metavar="N",
                         help="spectrum FFT size when opening the SDR (default: gui_settings.json, 1024)")
+    ui_grp.add_argument("--esp-sdr", metavar="PORT",
+                        help="also show a 2.4 GHz spectrum + waterfall from an ESP32 running ESP-SDR (stock "
+                             "firmware, or the CircuitMess Bit in host mode) on this serial port; 'auto' probes "
+                             "every Espressif USB port; 'off' ignores esp_sdr.port in the config. --gui/--tui only")
+    ui_grp.add_argument("--no-rtl", action="store_true",
+                        help="no RTL-SDR (and no decoders): only the 2.4 GHz --esp-sdr view. Also happens "
+                             "by itself when a 2.4 GHz port is set and the RTL-SDR can't be opened")
+    ui_grp.add_argument("--sx-rx", metavar="RECEIVER",
+                        help="let the LilyGO T3-S3's SX1262 (on --esp-sdr) demodulate this receiver's channel, "
+                             "e.g. LongFast, a MeshCore or LoRaWAN receiver, or the Emax station; its packets "
+                             "go to the decoders like the RTL-SDR's. One channel at a time; the board's "
+                             "spectrum views pause meanwhile. Works without an RTL-SDR too (--no-rtl), also "
+                             "in text mode. 'off' ignores esp_sdr.sx_rx")
+    ui_grp.add_argument("--view", metavar="rtl+esp+sx",
+                        help="with --esp-sdr: which spectra to show side by side, joined by '+': rtl "
+                             "(RTL-SDR), esp (2.4 GHz), sx (the T3-S3's SX1262 sub-GHz sweeps); e.g. "
+                             "'rtl+sx' or 'esp'. GUI default: last used; switch with V / v")
     lp.add_argument("--screenshot", help=argparse.SUPPRESS)  # GUI: save a PNG after --duration s and exit
 
     add_source_args(lp.add_argument_group(
@@ -397,23 +414,37 @@ def _radio_stack_missing(exc: ImportError):
     return 3
 
 
-def open_local_core(cfg, args, ust, *, live_view: bool):
-    """Open the SDR (or IQ file) with its own decoders."""
+class RtlUnavailable(Exception):
+    """The RTL-SDR (or the GNU Radio stack) can't be opened; the 2.4 GHz view can go on alone."""
+
+
+def open_local_core(cfg, args, ust, *, live_view: bool, fallback: bool = False, no_sdr: bool = False):
+    """Open the SDR (or IQ file) with its own decoders. fallback: raise RtlUnavailable instead of
+    failing when the live RTL-SDR or GNU Radio is missing (a 2.4 GHz source can run without).
+    no_sdr: decoders only, for frames from the T3-S3's SX1262 (no GNU Radio needed)."""
     from meshsdr.core import MonitorCore
 
+    if no_sdr:
+        return MonitorCore(cfg, fft_size=ust.fft_size, spectrum_window=ust.window, no_sdr=True)
     apply_source_args(cfg, args)
     try:
         return MonitorCore(cfg, iq_file=args.iq_file, iq_format=args.iq_format, iq_center_hz=args.iq_center,
                            soft_decoding=not args.hard_decoding, fft_size=ust.fft_size, spectrum_window=ust.window,
                            realtime=args.realtime or (live_view and args.iq_file is not None), iq_loop=args.iq_loop)
     except ImportError as e:               # gnuradio / pmt / osmosdr / gr-lora_sdr not installed
+        if fallback:
+            raise RtlUnavailable(f"GNU Radio stack not available ({getattr(e, 'name', '') or e})") from e
         raise SystemExit(_radio_stack_missing(e)) from e
+    except RuntimeError as e:              # e.g. "Wrong rtlsdr device index given": no dongle
+        if fallback and not args.iq_file:
+            raise RtlUnavailable(f"RTL-SDR {cfg.sdr.device}: {e}") from e
+        raise
 
 
-def start_sharing(core, cfg, args, path: str):
+def start_sharing(core, cfg, args, path: str, source: str | None = None):
     from meshsdr.server import Server
 
-    src = f"IQ file {args.iq_file}" if args.iq_file else f"RTL-SDR {cfg.sdr.device}"
+    src = source or (f"IQ file {args.iq_file}" if args.iq_file else f"RTL-SDR {cfg.sdr.device}")
     try:
         return Server(core, path, source=src).start()
     except (RuntimeError, OSError) as e:
@@ -458,10 +489,19 @@ def cmd_listen(cfg, args) -> int:
     ui = "gui" if args.gui else "tui" if args.tui else None
     ust, settings_path = load_ui_settings(cfg, args)
 
+    sx_name = sx_rx_name(cfg, args)
+    if sx_name:
+        err = check_sx_rx(cfg, args, sx_name)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+    if args.no_rtl and not sx_name:
+        return run_esp_only(cfg, args, ui, ust, settings_path)
+
     # ---- one SDR, many front-ends: attach to a running LoRaSpy, or open the SDR and share it
     sock_path = args.socket or share.default_socket_path()
     server = None
-    remote = not args.standalone and share.server_alive(sock_path)
+    remote = not args.standalone and not args.no_rtl and share.server_alive(sock_path)
     if args.connect and not remote:
         print(f"no LoRaSpy is serving {sock_path} (start one with: loraspy.py serve)", file=sys.stderr)
         return 1
@@ -481,9 +521,24 @@ def cmd_listen(cfg, args) -> int:
         if proto_filter is not None and ui:
             print("note: --protocol is not applied to a shared SDR from the GUI/TUI; use the decoder list",
                   file=sys.stderr)
+        if sx_name:
+            print("note: --sx-rx needs this process to own the decoders; not applied while attached "
+                  "(use --standalone, or give --sx-rx to the LoRaSpy that owns the SDR)", file=sys.stderr)
+            sx_name = ""
         fmt = None
     else:
-        core = open_local_core(cfg, args, ust, live_view=ui is not None)
+        try:
+            if args.no_rtl:
+                core = open_local_core(cfg, args, ust, live_view=ui is not None, no_sdr=True)
+            else:
+                core = open_local_core(cfg, args, ust, live_view=ui is not None,
+                                       fallback=bool((ui or sx_name) and esp_port(cfg, args)))
+        except RtlUnavailable as e:
+            if not sx_name:
+                print(f"note: {e} — showing only the 2.4 GHz source", file=sys.stderr)
+                return run_esp_only(cfg, args, ui, ust, settings_path)
+            print(f"note: {e} — decoding only what the SX1262 receives", file=sys.stderr)
+            core = open_local_core(cfg, args, ust, live_view=ui is not None, no_sdr=True)
         if proto_filter is not None:
             # receivers of other protocols are not even connected (no CPU)
             core.set_receivers_enabled({rx.name for rx in cfg.receivers if rx.protocol in proto_filter})
@@ -518,10 +573,13 @@ def cmd_listen(cfg, args) -> int:
 
     if not ui:
         src = f"IQ file {args.iq_file}" if args.iq_file else f"RTL-SDR {cfg.sdr.device}"
-        if not remote:
+        if getattr(core, "no_sdr", False):
+            print(f"No RTL-SDR: decoding what the SX1262 on {esp_port(cfg, args)} receives ({sx_name})",
+                  file=sys.stderr)
+        elif not remote:
             print(f"Listening via {src}, tuner {core.center_hz / 1e6:.4f} MHz @ "
                   f"{cfg.sdr.sample_rate / 1e6:g} MS/s", file=sys.stderr)
-        for rx in core.cfg.receivers:
+        for rx in core.cfg.receivers if not getattr(core, "no_sdr", False) else []:
             print(f"  {rx.describe()}", file=sys.stderr)
 
         def show(ev):
@@ -547,18 +605,33 @@ def cmd_listen(cfg, args) -> int:
         except ValueError as e:
             print(f"note: --gain not applied: {e}", file=sys.stderr)
     if not remote and not args.standalone:
-        server = start_sharing(core, cfg, args, sock_path)
+        server = start_sharing(core, cfg, args, sock_path,
+                               source=f"SX1262 on {esp_port(cfg, args)}" if core.no_sdr else None)
         if server:
             print(f"sharing this SDR on {sock_path} — start more front-ends (--gui, --tui, text, "
                   f"Wireshark) and they attach", file=sys.stderr)
     started = time.time()
+    esp = open_esp_sdr(cfg, args, ui, packets=bool(sx_name))
+    if esp is not None and not remote:
+        from meshsdr.sxrx import SxReceiver
+
+        sx_rx = SxReceiver(esp, core)                # off until chosen: here, or in the GUI / TUI (r)
+        if sx_name:
+            sx_rx.select(sx_name)                    # checked by check_sx_rx above
+            print(f"SX1262 receiving {sx_name} — the board's spectrum views pause meanwhile", file=sys.stderr)
+    if getattr(core, "no_sdr", False) and ui == "gui" and not args.view:
+        ust.view = "esp+sx"                          # no RTL-SDR pane to look at (not saved)
     try:
         if ui == "tui":
             from meshsdr.tui import run_tui
-            run_tui(core)
+            run_tui(core, esp, args.view or ("esp+sx" if getattr(core, "no_sdr", False) else "rtl+esp+sx"))
         elif ui == "gui":
             from meshsdr.gui import run_gui
-            run_gui(core, ust, settings_path, screenshot=args.screenshot, screenshot_after=args.duration or 8.0)
+            if esp is not None and args.view:
+                from meshsdr.ui_settings import normalize_view
+                ust.view = normalize_view(args.view)
+            run_gui(core, ust, settings_path, screenshot=args.screenshot, screenshot_after=args.duration or 8.0,
+                    esp=esp)
         else:
             while not stop.is_set():
                 if core.finished.is_set() and (remote or core._frames.empty()):
@@ -573,6 +646,8 @@ def cmd_listen(cfg, args) -> int:
             install_stop(stop)          # fresh: the first Ctrl-C (or the UI's handlers) was used
             linger(server, core, stop)
     finally:
+        if esp is not None:
+            esp.stop()
         core.stop()
         if jsonl:
             jsonl.close()
@@ -582,6 +657,85 @@ def cmd_listen(cfg, args) -> int:
             print(f"\n{t['frames']} frames ({by or 'none'}), {t['crc_err']} CRC errors, {t['decrypted']} decrypted"
                   + (" (totals of the shared SDR)" if remote else ""), file=sys.stderr)
     return 0
+
+
+def esp_port(cfg, args) -> str:
+    """--esp-sdr, else esp_sdr.port in the config; "" when there is none (or 'off')."""
+    port = args.esp_sdr if args.esp_sdr is not None else cfg.esp_sdr.get("port", "")
+    return "" if not port or port == "off" else port
+
+
+def run_esp_only(cfg, args, ui, ust, settings_path) -> int:
+    """No RTL-SDR: only the 2.4 GHz view, in its own window / terminal UI."""
+    if not esp_port(cfg, args):
+        print("--no-rtl needs a 2.4 GHz source: --esp-sdr PORT (or esp_sdr.port in the config)", file=sys.stderr)
+        return 2
+    if not ui:
+        print("the 2.4 GHz source only shows a spectrum: add --gui or --tui", file=sys.stderr)
+        return 2
+    esp = open_esp_sdr(cfg, args, ui)
+    if esp is None:
+        return 1
+    try:
+        if ui == "gui":
+            from meshsdr.gui_esp import run_esp_gui
+            if args.view:
+                from meshsdr.ui_settings import normalize_view
+                ust.view = normalize_view(args.view)
+            run_esp_gui(esp, ust, settings_path, screenshot=args.screenshot, screenshot_after=args.duration or 8.0)
+        else:
+            from meshsdr.tui import run_esp_tui
+            run_esp_tui(esp, args.view or "esp+sx")
+    finally:
+        esp.stop()
+    return 0
+
+
+def sx_rx_name(cfg, args) -> str:
+    """--sx-rx, else esp_sdr.sx_rx in the config; "" for none (or 'off')."""
+    name = args.sx_rx if args.sx_rx is not None else cfg.esp_sdr.get("sx_rx", "")
+    return "" if not name or name == "off" else name
+
+
+def check_sx_rx(cfg, args, name: str) -> str | None:
+    """An error message when --sx-rx can't work, before anything is opened."""
+    from meshsdr import sxrx
+
+    if not esp_port(cfg, args):
+        return "--sx-rx needs the T3-S3's port: --esp-sdr PORT (or esp_sdr.port in the config)"
+    rx = next((r for r in cfg.receivers if r.name == name), None)
+    if rx is None:
+        names = [r.name for r in cfg.receivers if sxrx.supported(r)]
+        return f"--sx-rx: no receiver named {name!r}; the SX1262 can take: {', '.join(names) or 'none configured'}"
+    try:
+        sxrx.config_line(rx)
+    except ValueError as e:
+        return f"--sx-rx: {e}"
+    return None
+
+
+def open_esp_sdr(cfg, args, ui, packets: bool = False):
+    """The ESP-SDR board (--esp-sdr, else esp_sdr.port in the config): spectra for the GUI/TUI, and
+    with packets (--sx-rx) the T3-S3's SX1262 receiver, also in text mode. It belongs to this
+    front-end: it is not shared over the socket (one serial port, one owner)."""
+    port = esp_port(cfg, args)
+    if not port:
+        return None
+    if not ui and not packets:
+        if args.esp_sdr:
+            print("note: --esp-sdr only shows a spectrum, with --gui or --tui", file=sys.stderr)
+        return None
+    try:
+        import serial  # noqa: F401
+    except ImportError:
+        print("note: no 2.4 GHz pane: --esp-sdr needs pyserial (pip install pyserial)", file=sys.stderr)
+        return None
+    from meshsdr.espsdr import EspSdrConfig, EspSdrSource
+
+    fields = {k: v for k, v in cfg.esp_sdr.items() if k in EspSdrConfig.__dataclass_fields__}
+    fields["port"] = port
+    print(f"2.4 GHz ESP-SDR source on {port}", file=sys.stderr)
+    return EspSdrSource(EspSdrConfig(**fields)).start()
 
 
 def linger(server, core, stop: threading.Event):

@@ -220,6 +220,7 @@ class Config:
     keys_path: Path | None = None
     enabled_decoders: set[str] | None = None   # decoders.jsonc "enabled"; None = never set (all idle)
     extra: dict = field(default_factory=dict)
+    esp_sdr: dict = field(default_factory=dict)   # "esp_sdr" section: meshsdr.espsdr.EspSdrConfig fields
 
 
 KEYS_FILE = "keys.jsonc"
@@ -432,4 +433,5 @@ def load_config(path: str | Path) -> Config:
                   meshcore_channels=keys["meshcore_channels"], meshcore_identities=keys["meshcore_identities"],
                   meshcore_public_keys=keys["meshcore_public_keys"],
                   lorawan_sessions=keys["lorawan_sessions"], lorawan_otaa=keys["lorawan_otaa"],
-                  source_path=Path(path), keys_path=kpath, enabled_decoders=enabled_decoders)
+                  source_path=Path(path), keys_path=kpath, enabled_decoders=enabled_decoders,
+                  esp_sdr=dict(raw.get("esp_sdr") or {}))

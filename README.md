@@ -392,6 +392,87 @@ by kind, channel and ID), model, temperature (°C and °F), humidity, wind, gust
 total and rain since LoRaSpy started, battery, the counter and its step (gaps = missed
 transmissions), and how many copies passed the checksum. Both tone polarities are tried.
 
+## 2.4 GHz spectrum (ESP32 / ESP-SDR)
+
+Next to the RTL-SDR, the GUI and TUI can show a second, independent **2.4 GHz spectrum and
+waterfall** from an ESP32 running [ESP-SDR](https://github.com/ESPARGOS/esp-sdr) over its standard
+host protocol (USB serial). Only the spectrum: nothing is decoded on 2.4 GHz yet.
+
+```bash
+./loraspy.py listen --gui --esp-sdr /dev/serial/by-id/usb-Espressif_…-if00          # side by side
+./loraspy.py listen --gui --esp-sdr /dev/ttyACM0 --view esp                         # 2.4 GHz only
+./loraspy.py listen --tui --esp-sdr /dev/ttyACM0
+./loraspy.py listen --gui --no-rtl --esp-sdr /dev/ttyACM0                       # no RTL-SDR at all
+python -m meshsdr.espsdr /dev/ttyACM0        # probe a board: INFO, CAPS, SPECINFO?, one spectrum
+```
+
+**Without an RTL-SDR.** `--no-rtl` opens only the 2.4 GHz source, in a window (or TUI) of its
+own: no decoders, and no GNU Radio needed (numpy, pyserial and pyqtgraph or textual are enough).
+The same happens by itself when a 2.4 GHz port is set and the RTL-SDR can't be opened (no dongle,
+or GNU Radio missing): LoRaSpy says so and carries on with the 2.4 GHz view. The keys are the
+same as in the full TUI (`v`, `t`, `,` `.`, `-` `+`).
+
+Or set `esp_sdr.port` in `config.jsonc` (see `config.example.jsonc`); `--esp-sdr off` ignores it.
+The spectra sit side by side in any combination: the GUI's **View** button (V: all, then each
+alone; ▾ to pick any) and `--view rtl+esp+sx` (or `esp`, `rtl+sx`, …; the GUI remembers the last
+one in `gui_settings.json`). Each ESP pane has its own centre, span and presets. In the TUI `v`
+switches the view, `t` picks the 2.4 GHz or sub-GHz stream, then `,` `.` move it by half a span
+and `-` `+` change the span.
+
+**Sub-GHz sweeps (LilyGO T3-S3).** On the T3-S3's front-panel firmware (T3_UI build) the board's
+SX1262 LoRa radio also does fast RSSI sweeps anywhere in 150–960 MHz, shown as a third pane in
+dBm (the radio's RSSI, 0.5 dB steps). It shares the board's serial port with the 2.4 GHz view: the
+two take turns, and a hidden view gets no time, so showing only one makes it faster. Measured on
+the T3-S3: 863–873 MHz in 128 points (auto RBW 78.2 kHz) is a 52 ms sweep, 15 sweeps/s alone
+and 10/s next to the 2.4 GHz view. A narrower RBW is finer and more sensitive but slower: the RSSI
+needs ~20000/RBW µs to settle at each point. The pane appears by itself when the firmware has the
+SX1262 commands (`CAPS` lists `SX1262`, or `SX STATUS?` answers); stock ESP-SDR and the Bit don't.
+The antenna and filter are for 868 MHz, so far-off frequencies read low. Overlays: a sub-GHz band
+plan (433 ISM, PMR446, LTE B20, SRD 868, GSM-900; typed in from memory, **not verified**) and the
+EU868 sub-bands of ERC Rec. 70-03.
+
+- **Boards.** Stock ESP-SDR on an ESP32-S3 (e.g. a LilyGO T3-S3) uses the on-chip FFT with
+  continuous capture (`SPEC`). Firmware without `SPEC` in `CAPS`, such as the CircuitMess Bit's
+  host mode, gets `CAP16` bursts with the FFT done here. Open only boards running host-protocol
+  firmware: `auto` sends `SYNC` to every Espressif USB port.
+- **Span.** The S3 captures at 80 MS/s with the widest analog filter (`BANDWIDTH 0`, ~69 MHz)
+  and the middle 60 MHz of each capture is used. Wider spans retune and stitch 60 MHz tiles
+  (~40 ms per retune), so the row rate drops as the span grows. The S3 receives about 1.85–2.75 GHz.
+- **Levels are relative dB.** The gain is the radio's AGC (or a PHY table index, `gain`), not
+  calibrated. With AGC each capture can get a different gain, which shows as tile-wide steps in
+  the waterfall: a fixed `gain` index gives a steadier picture.
+- **Artefacts.** The LO/DC spike at the centre of every tile is bridged over (`dc_bins`), so a
+  signal exactly on an LO is hidden too. A fixed internal spur sits near 2448 MHz.
+- **Overlays.** EU band plan (LTE, DECT, MSS, ISM, radar), Wi-Fi channels 1–14 as 5 MHz slots in
+  resistor colours, and BLE advertising channels 37/38/39. The band plan is the EU harmonised
+  allocation typed in from memory, **not verified** against the national (HAKOM) table.
+- **Not shared.** The serial port belongs to the front-end that opened it; attached front-ends
+  can't see it.
+
+**SX1262 as a receiver (LilyGO T3-S3).** The same radio can also demodulate packets itself and
+hand them to LoRaSpy's decoders, like a second receiver:
+
+```bash
+./loraspy.py listen --tui --esp-sdr /dev/serial/by-id/usb-Espressif_…-if00 --sx-rx LongFast
+./loraspy.py listen --no-rtl --esp-sdr /dev/ttyACM1 --sx-rx "Emax 433"     # text, no RTL-SDR or GNU Radio
+```
+
+`--sx-rx` takes the name of a configured decoder: a Meshtastic preset, a MeshCore or LoRaWAN
+receiver (LoRa: frequency, SF, bandwidth, CR, sync word, IQ inversion are taken from it), or the
+Emax weather station (2-FSK). Its packets appear as receiver "SX1262 <name>" in the packet list,
+text output, `--jsonl`, `--pcap` and on the shared socket, with the radio's own RSSI (dBm) and SNR.
+Unlike the RTL-SDR, which decodes every channel at once, the SX1262 receives one channel at a time,
+and while it does, the board's 2.4 GHz and sweep views pause (one radio, one port). In the GUI the
+sub-GHz pane's **receive** box switches it (off = sweeps); in the TUI `r` turns it on and off.
+Without an RTL-SDR (`--no-rtl`, or none found) LoRaSpy runs its decoders on the SX1262's packets
+alone. Nothing is transmitted.
+
+Without hardware: `python tools/simulate_espsdr.py` makes a fake S3 on a pty (Wi-Fi bursts,
+BLE adverts, a CW tone at 2450.0 MHz for checking the orientation, and with `--sx caps|status`
+SX1262 sweeps with GSM-900, LTE-800 and bursty 868 / 433 MHz traffic, and `SX RX` packets: Meshtastic
+texts on the default LongFast channel with an occasional CRC error, or Emax weather frames) and prints the path to give
+to `--esp-sdr`.
+
 ## IQ recordings
 
 `loraspy.py record` saves raw IQ samples, for looking at signals LoRaSpy doesn't decode

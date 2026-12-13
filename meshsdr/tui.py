@@ -324,13 +324,146 @@ class Stats(Static):
         self.update(t)
 
 
-class MonitorTUI(App):
+STREAM_NAMES = {"rtl": "RTL-SDR", "esp": "2.4 GHz", "sx": "Sub-GHz"}
+STREAM_BINDINGS = [
+    Binding("v", "view", "view"),
+    Binding("t", "target", "2.4/sub-GHz keys"),
+    Binding("comma", "esp_step(-1)", "◀"),
+    Binding("full_stop", "esp_step(1)", "▶"),
+    Binding("minus", "esp_span(0.5)", "span−"),
+    Binding("plus,equals_sign", "esp_span(2)", "span+"),
+    Binding("r", "sx_receive", "SX1262 rx on/off"),
+]
+
+
+class StreamViews:
+    """The spectrum row of the TUIs: RTL-SDR, 2.4 GHz (ESP-SDR) and the T3-S3's SX1262 sub-GHz
+    sweeps side by side in any combination (v: all, then each alone). The sub-GHz column appears
+    once the board says it has an SX1262; only shown ESP-SDR streams get port time. t picks the
+    stream that , . (move by half a span) and - + (span) act on."""
+
+    def _stream_init(self, esp, view: str, has_rtl: bool):
+        from .ui_settings import normalize_view
+
+        self.esp = esp
+        self.view_wanted = normalize_view(view)
+        self.has_rtl = has_rtl
+        self.target = "esp"
+        self._sx_mounted = False
+
+    def _stream_column(self, name: str, src) -> Vertical:
+        view = SpectrumView(src, id=f"{name}-spectrum")
+        view.floor, view.ceil = src.levels              # dB rel. / dBm, not dBFS
+        return Vertical(Static(f"{STREAM_NAMES[name]}: starting…", id=f"{name}-status", classes="stream-status"),
+                        view, id=f"{name}-col", classes="stream-col")
+
+    def _present(self) -> list[str]:
+        # sx once its column is really in the DOM (mount() completes after this tick)
+        return (["rtl"] if self.has_rtl else []) + (["esp"] if self.esp is not None else []) + \
+            (["sx"] if self._sx_mounted and self.query("#sx-spectrum") else [])
+
+    def _shown(self) -> list[str]:
+        present = self._present()
+        return [n for n in present if n in self.view_wanted.split("+")] or present
+
+    def _src(self, name: str):
+        return self.esp if name == "esp" else self.esp.sx
+
+    def _apply_view(self):
+        names = self._shown()
+        for n in self._present():
+            self.query_one("#spectrum" if n == "rtl" else f"#{n}-col").display = n in names
+        if self.esp is not None:
+            self.esp.set_roles({"24": "esp" in names, "sx": "sx" in names})
+            if self.target not in names:
+                self.target = next((n for n in ("esp", "sx") if n in names), self.target)
+        self.query_one("#spectrum-box").border_title = "¹spectrum — " + " │ ".join(STREAM_NAMES[n] for n in names)
+
+    def _check_sx(self):
+        if self.esp is not None and not self._sx_mounted and self.esp.sx.available:
+            self._sx_mounted = True
+            self.query_one("#spec-row").mount(self._stream_column("sx", self.esp.sx))
+            self.set_timer(0.3, self._apply_view)
+
+    def _tick_streams(self):
+        for n in ("esp", "sx"):
+            if n in self._present():
+                self.query_one(f"#{n}-spectrum", SpectrumView).tick()
+
+    def _status_streams(self):
+        self._check_sx()
+        for n in ("esp", "sx"):
+            if n in self._present():
+                mark = "▶ " if n == self.target and len([m for m in self._shown() if m != "rtl"]) > 1 else ""
+                self.query_one(f"#{n}-status", Static).update(
+                    Text(mark + self._src(n).status_text(), style=BTOP["fg"] if mark else BTOP["graph_text"]))
+
+    def action_view(self):
+        present = self._present()
+        options = ["+".join(present)] + (present if len(present) > 1 else [])
+        cur = "+".join(self._shown())
+        self.view_wanted = options[(options.index(cur) + 1) % len(options)] if cur in options else options[0]
+        self._apply_view()
+
+    def action_target(self):
+        shown = [n for n in self._shown() if n != "rtl"]
+        if shown:
+            self.target = shown[(shown.index(self.target) + 1) % len(shown)] if self.target in shown else shown[0]
+            self._status_streams()
+
+    def action_esp_step(self, step: int):
+        src = self._src(self.target)
+        try:
+            src.set_center(src.center_hz + step * src.sample_rate / 2)
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+
+    def action_esp_span(self, factor: float):
+        src = self._src(self.target)
+        try:
+            src.set_span(min(max(src.span_mhz * factor, min(src.spans_mhz)), max(src.spans_mhz)))
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+
+    def action_sx_receive(self):
+        """The SX1262 receiver on/off: the last receiver chosen (--sx-rx), else the first LoRa one."""
+        ctl = getattr(self.esp, "sx_rx", None) if self.esp is not None else None
+        if ctl is None or not self.esp.sx.available:
+            self.notify("no SX1262 receiver here (T3-S3 firmware with SX commands, decoders in this process)",
+                        severity="warning")
+            return
+        if ctl.rx is not None:
+            self._sx_last = ctl.rx.name
+            ctl.select(None)
+            self.notify("SX1262 receiver off: sweeps and 2.4 GHz resume", timeout=3)
+            return
+        name = getattr(self, "_sx_last", None) or next(iter(ctl.choices()), None)
+        if not name:
+            self.notify("no decoder the SX1262 can stand in for", severity="warning")
+            return
+        try:
+            ctl.select(name)
+            self.notify(f"SX1262 receiving {name}: packets go to the packet list", timeout=3)
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+
+    def _freeze_streams(self, frozen: bool):
+        for n in ("esp", "sx"):
+            if n in self._present():
+                self.query_one(f"#{n}-spectrum", SpectrumView).frozen = frozen
+
+
+class MonitorTUI(StreamViews, App):
     TITLE = "LoRaSpy"
     CSS = f"""
     Screen {{ background: {BTOP['bg']}; color: {BTOP['fg']}; }}
     Stats {{ height: 1; background: {BTOP['bg']}; }}
     #spectrum-box {{ height: 45%; border: round {BTOP['cpu_box']}; border-title-color: {BTOP['title']};
                     border-title-style: bold; padding: 0 1; }}
+    #spec-row {{ height: 1fr; }}
+    #spectrum {{ width: 1fr; }}
+    .stream-col {{ width: 1fr; border-left: vkey {BTOP['div']}; padding-left: 1; }}
+    .stream-status {{ height: 1; }}
     #bottom {{ height: 1fr; }}
     #decoders {{ width: 50; border: round {BTOP['mem_box']}; border-title-color: {BTOP['title']};
                 border-title-style: bold; }}
@@ -365,18 +498,27 @@ class MonitorTUI(App):
         Binding("right_square_bracket", "gain(1)", "gain+"),
         Binding("g", "gain_agc", "AGC"),
         Binding("k", "keys", "keys"),
-    ]
+    ] + STREAM_BINDINGS                      # only with an ESP-SDR source (check_action)
 
-    def __init__(self, core: MonitorCore):
+    def __init__(self, core: MonitorCore, esp=None, view: str = "rtl+esp+sx"):
         super().__init__()
         self.core = core
+        self._stream_init(esp, view, has_rtl=True)   # esp: meshsdr.espsdr.EspSdrSource, or None
+
+    def check_action(self, action: str, parameters) -> bool | None:
+        if action in ("view", "target", "esp_step", "esp_span", "sx_receive") and self.esp is None:
+            return False
+        return True
         self.paused = False
         self.events: dict[str, object] = {}
 
     def compose(self) -> ComposeResult:
         yield Stats(self.core, id="stats")
         with Vertical(id="spectrum-box"):
-            yield SpectrumView(self.core, id="spectrum")
+            with Horizontal(id="spec-row"):
+                yield SpectrumView(self.core, id="spectrum")
+                if self.esp is not None:
+                    yield self._stream_column("esp", self.esp)
         with Horizontal(id="bottom"):
             yield DataTable(id="decoders", cursor_type="row", zebra_stripes=False)
             with Vertical(id="right"):
@@ -398,6 +540,10 @@ class MonitorTUI(App):
         self.query_one("#details-box").border_title = "⁴details"
         self.set_interval(1 / 15, self._fast)
         self.set_interval(0.5, self._slow)
+        if self.esp is not None:
+            self._apply_view()
+            self.query_one("#spectrum-box").border_subtitle = \
+                "v view · t 2.4/sub-GHz keys · , . move · - + span · waterfall ≈20 s · ◆ decoded packet"
 
     def _fill_decoders(self):
         """(Re)build the decoder rows; decoders can be added/removed from the GUI or `loraspy.py decoder`."""
@@ -426,6 +572,8 @@ class MonitorTUI(App):
     def _fast(self):
         spec = self.query_one("#spectrum", SpectrumView)
         spec.tick()
+        if self.esp is not None:
+            self._tick_streams()
         for ev in self.core.drain_events():
             band = self.core.band_for(ev.frame)
             color = _hex(PROTOCOL_COLORS[ev.frame.protocol])
@@ -435,6 +583,8 @@ class MonitorTUI(App):
 
     def _slow(self):
         self.query_one("#stats", Stats).tick()
+        if self.esp is not None:
+            self._status_streams()
         dec = self.query_one("#decoders", DataTable)
         if getattr(self.core, "receivers_version", 0) != self._receivers_version:
             self._fill_decoders()
@@ -553,6 +703,8 @@ class MonitorTUI(App):
     def action_freeze(self):
         spec = self.query_one("#spectrum", SpectrumView)
         spec.frozen = not spec.frozen
+        if self.esp is not None:
+            self._freeze_streams(spec.frozen)
         self.query_one("#spectrum-box").border_subtitle = "FROZEN" if spec.frozen else \
             "waterfall ≈20 s · bands flash on decode · ◆ decoded packet"
 
@@ -562,14 +714,68 @@ class MonitorTUI(App):
         self.query_one("#details", Static).update("select a packet")
 
 
-def run_tui(core: MonitorCore):
+class EspTUI(StreamViews, App):
+    """The ESP-SDR streams only (2.4 GHz and, on a T3-S3, the SX1262 sub-GHz sweeps): no RTL-SDR,
+    no decoders."""
+    TITLE = "LoRaSpy ESP-SDR"
+    CSS = f"""
+    Screen {{ background: {BTOP['bg']}; color: {BTOP['fg']}; }}
+    #spectrum-box {{ height: 1fr; border: round #3b6fa5; border-title-color: {BTOP['title']};
+                    border-title-style: bold; padding: 0 1; }}
+    #spec-row {{ height: 1fr; }}
+    .stream-col {{ width: 1fr; border-left: vkey {BTOP['div']}; padding-left: 1; }}
+    .stream-status {{ height: 1; }}
+    Footer {{ background: {BTOP['bg']}; }}
+    """
+    BINDINGS = [Binding("q", "quit", "quit"), Binding("f", "freeze", "freeze")] + STREAM_BINDINGS
+
+    def __init__(self, esp, view: str = "esp+sx"):
+        super().__init__()
+        self._stream_init(esp, view, has_rtl=False)
+        self.frozen = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="spectrum-box"):
+            with Horizontal(id="spec-row"):
+                yield self._stream_column("esp", self.esp)
+        yield Footer()
+
+    def on_mount(self):
+        self.query_one("#spectrum-box").border_subtitle = \
+            "no RTL-SDR · v view · t 2.4/sub-GHz keys · band plans from memory (unverified)"
+        self._apply_view()
+        self.set_interval(1 / 15, self._tick_streams)
+        self.set_interval(0.5, self._status_streams)
+
+    def action_freeze(self):
+        self.frozen = not self.frozen
+        self._freeze_streams(self.frozen)
+
+
+def run_esp_tui(esp, view: str = "esp+sx"):
+    import signal
+
+    app = EspTUI(esp, view)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: app.exit())
+    try:
+        app.run()
+    finally:
+        esp.release_spectrum("tui")
+        esp.sx.release_spectrum("tui")
+
+
+def run_tui(core: MonitorCore, esp=None, view: str = "rtl+esp+sx"):
     """Runs until the user quits; the caller starts and stops the (local or remote) core."""
     import signal
 
-    app = MonitorTUI(core)
+    app = MonitorTUI(core, esp, view)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: app.exit())
     try:
         app.run()
     finally:
         core.release_spectrum("tui")
+        if esp is not None:
+            esp.release_spectrum("tui")
+            esp.sx.release_spectrum("tui")

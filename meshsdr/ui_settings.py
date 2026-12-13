@@ -24,6 +24,14 @@ TRACE_AVERAGES = [1, 2, 4, 8, 16, 32]          # 1 = off
 GRID_ALPHAS = {"Off": 0.0, "Light": 0.15, "Strong": 0.4}
 OPACITIES = [1.0, 0.7, 0.4]
 DOWNSAMPLE_MODES = ["peak", "mean", "off"]
+VIEW_NAMES = ["rtl", "esp", "sx"]              # spectrum row: RTL-SDR, 2.4 GHz ESP-SDR, SX1262 sub-GHz
+
+
+def normalize_view(view) -> str:
+    """'rtl+sx', 'esp', … in canonical order; 'split' (older settings) = rtl+esp."""
+    view = "rtl+esp" if view == "split" else str(view or "")
+    names = [n for n in VIEW_NAMES if n in view.replace(",", "+").split("+")]
+    return "+".join(names) or "rtl+esp+sx"
 
 
 @dataclass
@@ -50,6 +58,7 @@ class UISettings:
     waterfall_opacity: float = 1.0
     trace_points: bool = False         # draw a point per plotted value (FFT bins when zoomed in)
     downsample: str = "peak"           # trace drawn at screen resolution: peak / mean, or off (every bin)
+    view: str = "rtl+esp+sx"           # spectra side by side: rtl, esp (2.4 GHz), sx (T3-S3 sub-GHz) joined by +
 
     def validate(self) -> "UISettings":
         if self.fft_size not in FFT_SIZES:
@@ -76,6 +85,7 @@ class UISettings:
         self.trace_points = bool(self.trace_points)
         if self.downsample not in DOWNSAMPLE_MODES:
             self.downsample = "peak"
+        self.view = normalize_view(self.view)
         return self
 
 

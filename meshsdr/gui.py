@@ -195,9 +195,10 @@ def _box(title: str, color: str, widget: QtWidgets.QWidget) -> QtWidgets.QGroupB
 
 
 class MonitorWindow(QtWidgets.QMainWindow):
-    def __init__(self, core: MonitorCore, settings: UISettings, settings_path: str | None):
+    def __init__(self, core: MonitorCore, settings: UISettings, settings_path: str | None, esp=None):
         super().__init__()
         self.core = core
+        self.esp = esp            # meshsdr.espsdr.EspSdrSource: the 2.4 GHz pane, or None
         self.settings = settings
         self.settings_path = settings_path
         self.setWindowTitle(f"LoRaSpy — {core.center_hz / 1e6:.4f} MHz @ {core.sample_rate / 1e6:g} MS/s")
@@ -270,7 +271,18 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._build_plot_menu()
         self._apply_plot_options()
         self.boxes: dict[int, QtWidgets.QWidget] = {}
-        self.boxes[1] = _box("¹spectrum · waterfall", BOX["spectrum"], glw)
+        self.rtl_box = _box("¹spectrum · waterfall" + (" — RTL-SDR" if esp else ""), BOX["spectrum"], glw)
+        # spectrum row: RTL-SDR | 2.4 GHz | sub-GHz (T3-S3 SX1262) in any combination (View, V)
+        self.switcher = None
+        if esp is not None:
+            from .gui_esp import PaneSwitcher
+            self.switcher = PaneSwitcher(self, settings, self._save_settings, esp, _lut, _box)
+            self.switcher.add_box("rtl", self.rtl_box)
+            self.spec_split = self.switcher.splitter
+        else:
+            self.spec_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+            self.spec_split.addWidget(self.rtl_box)
+        self.boxes[1] = self.spec_split
         central.addWidget(self.boxes[1])
 
         # ---- bottom: decoders | packets + details
@@ -362,6 +374,9 @@ class MonitorWindow(QtWidgets.QMainWindow):
             tb.addAction(a)
             self.box_actions[n] = a
         tb.addSeparator()
+        if self.switcher is not None:
+            tb.addWidget(self.switcher.button)
+            tb.addSeparator()
         reset = QtGui.QAction("⤢ Reset view", self)
         reset.setShortcut(QtGui.QKeySequence("R"))
         reset.setToolTip("Full tuned span and the configured dB scale (R, or double-click a plot)")
@@ -574,6 +589,10 @@ class MonitorWindow(QtWidgets.QMainWindow):
         # hide a splitter whose children are all hidden, so the rest gets the space
         self.right_split.setVisible(self.boxes[3].isVisibleTo(self) or self.boxes[4].isVisibleTo(self))
         self.bottom_split.setVisible(self.boxes[2].isVisibleTo(self) or self.right_split.isVisibleTo(self))
+
+    def _save_settings(self):
+        if self.settings_path:
+            ui_settings.save(self.settings_path, self.settings)
 
     def reset_view(self):
         f0, f1 = self.freqs_mhz[0], self.freqs_mhz[-1]
@@ -832,6 +851,8 @@ class MonitorWindow(QtWidgets.QMainWindow):
             self.ceil = self.floor + new.level_range_db
         self._apply_spectrum_scale()
         self._apply_plot_options()
+        if self.switcher is not None:
+            self.switcher.apply_settings(new)
         self.timer.setInterval(int(1000 / new.lines_per_second))
         self.trace_timer.setInterval(int(1000 / new.spectrum_fps))
         if self.settings_path:
@@ -1145,7 +1166,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
 
 def run_gui(core: MonitorCore, settings: UISettings, settings_path: str | None = None,
-            screenshot: str | None = None, screenshot_after: float = 8.0):
+            screenshot: str | None = None, screenshot_after: float = 8.0, esp=None):
     """Runs until the window closes; the caller starts and stops the (local or remote) core."""
     import signal
 
@@ -1158,7 +1179,7 @@ def run_gui(core: MonitorCore, settings: UISettings, settings_path: str | None =
     wake.timeout.connect(lambda: None)
     wake.start(200)
     try:
-        win = MonitorWindow(core, settings, settings_path)
+        win = MonitorWindow(core, settings, settings_path, esp=esp)
         win.show()
         if screenshot:
             def grab():
@@ -1168,3 +1189,6 @@ def run_gui(core: MonitorCore, settings: UISettings, settings_path: str | None =
         app.exec()
     finally:
         core.release_spectrum("waterfall", "trace")
+        if esp is not None:
+            esp.release_spectrum("gui-waterfall", "gui-trace")
+            esp.sx.release_spectrum("gui-waterfall", "gui-trace")
