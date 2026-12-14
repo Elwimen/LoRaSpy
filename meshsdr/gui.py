@@ -586,9 +586,11 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
     def _show_box(self, n: int, on: bool):
         self.boxes[n].setVisible(on)
-        # hide a splitter whose children are all hidden, so the rest gets the space
-        self.right_split.setVisible(self.boxes[3].isVisibleTo(self) or self.boxes[4].isVisibleTo(self))
-        self.bottom_split.setVisible(self.boxes[2].isVisibleTo(self) or self.right_split.isVisibleTo(self))
+        # hide a splitter whose children are all hidden, so the rest gets the space. isHidden() (the
+        # widget's own flag), not isVisibleTo(): a box inside a hidden splitter is never "visible",
+        # so the splitter would never come back
+        self.right_split.setVisible(not self.boxes[3].isHidden() or not self.boxes[4].isHidden())
+        self.bottom_split.setVisible(not self.boxes[2].isHidden() or not self.right_split.isHidden())
 
     def _save_settings(self):
         if self.settings_path:
@@ -874,7 +876,10 @@ class MonitorWindow(QtWidgets.QMainWindow):
         while len(self.markers) > 150:
             old = self.markers.pop(0)
             self.wf_plot.removeItem(old["text"])
-        # table row
+        # table row; follow new rows while the list is scrolled to the bottom (as a terminal does),
+        # whether or not a row is selected; scrolled up to read, it stays put
+        bar = self.table.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 1
         row = self.table.rowCount()
         self.table.insertRow(row)
         clipped = getattr(ev.frame, "clipped", False)
@@ -896,7 +901,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
             first = self.table.item(0, 0)
             self.events.pop(first.data(QtCore.Qt.ItemDataRole.UserRole), None)
             self.table.removeRow(0)
-        if not self.table.selectedItems():
+        if follow:
             self.table.scrollToBottom()
 
     def _sync_shared(self):
