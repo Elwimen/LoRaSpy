@@ -433,7 +433,14 @@ EU868 sub-bands of ERC Rec. 70-03.
 
 - **Boards.** Stock ESP-SDR on an ESP32-S3 (e.g. a LilyGO T3-S3) uses the on-chip FFT with
   continuous capture (`SPEC`). Firmware without `SPEC` in `CAPS`, such as the CircuitMess Bit's
-  host mode, gets `CAP16` bursts with the FFT done here. Open only boards running host-protocol
+  host mode, gets `CAP16` bursts with the FFT done here. On the Bit's newer host mode
+  (bit-spectrum 9fd7f19+) LoRaSpy also turns on `FASTTUNE` (no RX recalibration on each retune)
+  and uses `FREQCAP` (tune and capture in one command), which makes stitched views faster; other
+  firmware just answers `ERR command` and nothing changes. On the Bit a fixed gain gives an even
+  waterfall: `"gain": 60` in `esp_sdr` (index 36–78 is 1 dB/step there). With fast-tune one 8192-sample
+  burst per tile is the default (`burst_captures` 0 = auto; 4 without fast-tune). Measured on the
+  Bit: 120 MHz (2 tiles) 19 rows/s, 1.85–2.75 GHz (15 tiles) 0.40 s per sweep, against 4.3 rows/s
+  and 2.0 s with the old retune path and 4 bursts per tile. Open only boards running host-protocol
   firmware: `auto` sends `SYNC` to every Espressif USB port.
 - **Span.** The S3 captures at 80 MS/s with the widest analog filter (`BANDWIDTH 0`, ~69 MHz)
   and the middle 60 MHz of each capture is used. Wider spans retune and stitch 60 MHz tiles

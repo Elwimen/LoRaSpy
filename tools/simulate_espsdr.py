@@ -98,8 +98,9 @@ def meshtastic_frame(text: str, sender: int = 0x5137E57D) -> bytes:
 
 
 class Fake:
-    def __init__(self, fd: int, fps: float, sx: str = "caps"):
-        self.fd, self.fps, self.sx = fd, fps, sx
+    def __init__(self, fd: int, fps: float, sx: str = "caps", bit: str = ""):
+        self.fd, self.fps, self.sx, self.bit = fd, fps, sx, bit
+        self.fasttune = 0.0
         self.sx_ready = False
         self.sx_mode = None            # ("lora", {k: v}) or ("fsk", {k: v}) after SX LORA / SX FSK
         self.buf = b""
@@ -146,7 +147,10 @@ class Fake:
         elif cmd == "INFO":
             self.reply("S3SDR 6 burst 16380")
         elif cmd == "CAPS":
-            self.reply("CAPS SPEC SPECN SPECCAPS SPECSTAT DCT IQS" + (" SX1262" if self.sx == "caps" else ""))
+            if self.bit:      # the Bit's host mode: no SPEC (its ring would overlap BLE memory)
+                self.reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 BITHOST")
+            else:
+                self.reply("CAPS SPEC SPECN SPECCAPS SPECSTAT DCT IQS" + (" SX1262" if self.sx == "caps" else ""))
         elif cmd == "VERSION?":
             self.reply('VERSION {"git":"simulated","built":"now"}')
         elif cmd == "TRANSPORT?":
@@ -158,9 +162,16 @@ class Fake:
         elif cmd == "RELEASE":
             self.reply("OK")
         elif cmd == "FREQ" and len(a) == 2:
-            time.sleep(0.04)                         # PLL + DC recalibration
-            self.lo = float(int(a[1]))
+            self.retune(int(a[1]))
             self.reply("OK")
+        elif cmd == "CAP16" and len(a) == 3 and self.bit:
+            self.cap16(int(a[1]))
+        elif cmd == "FASTTUNE" and len(a) == 2 and self.bit == "fast":
+            self.fasttune = float(a[1])
+            self.reply("OK")
+        elif cmd == "FREQCAP" and len(a) == 3 and self.bit == "fast":
+            self.retune(int(a[1]))
+            self.cap16(int(a[2]))
         elif cmd == "BANDWIDTH" and len(a) == 2:
             self.bw = 69.0 if float(a[1]) == 0 else min(max(float(a[1]), 13), 69)
             self.reply("OK")
@@ -173,6 +184,29 @@ class Fake:
             self.spec(*[int(x) for x in a[1:7]])
         else:
             self.reply(f"ERR unknown {cmd}")
+
+    def retune(self, mhz: int):
+        """~22 ms on the Bit with an RX recalibration; FASTTUNE skips it within its distance."""
+        if self.bit:
+            time.sleep(0.004 if self.fasttune and abs(mhz - self.lo) <= self.fasttune else 0.022)
+        else:
+            time.sleep(0.04)                         # PLL + DC recalibration
+        self.lo = float(mhz)
+
+    def cap16(self, n: int):
+        """n samples at 80 MS/s as (I, -Q) int8 pairs: noise, the 2450.0 MHz test tone, a little DC."""
+        n = max(1, min(n, 16380))
+        t = np.arange(n) / 80e6
+        x = rng.normal(0, 3, n) + 1j * rng.normal(0, 3, n) + 2 + 1j
+        if abs(2450.0 - self.lo) < 34:
+            x = x + 40 * np.exp(2j * np.pi * (2450.0 - self.lo) * 1e6 * t)
+        iq = np.empty(2 * n, np.int8)
+        iq[0::2] = np.clip(np.rint(x.real), -127, 127)
+        iq[1::2] = np.clip(np.rint(-x.imag), -127, 127)
+        raw = iq.tobytes()
+        time.sleep(len(raw) / 0.7e6)                 # ~0.7 MB/s over the Bit's USB
+        self.reply(f"DATA {n} {zlib.crc32(raw):08x} 102")
+        self.send(raw)
 
     def sx_command(self, a):
         sub = a[0].upper() if a else ""
@@ -290,6 +324,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fps", type=float, default=60.0, help="spectrum frames per second in a SPEC run")
     ap.add_argument("--link", help="also make this symlink to the pty (e.g. /tmp/espsdr-sim)")
+    ap.add_argument("--bit", choices=["host", "fast"],
+                    help="act as the CircuitMess Bit's host mode instead: no SPEC, CAP16 bursts; 'fast' adds "
+                         "FASTTUNE / FREQCAP (bit-spectrum 9fd7f19+)")
     ap.add_argument("--sx", choices=["caps", "status", "none"], default="caps",
                     help="SX1262 commands (T3_UI firmware): advertised in CAPS, only via SX STATUS?, or absent")
     args = ap.parse_args()
@@ -302,7 +339,7 @@ def main():
             os.unlink(args.link)
         os.symlink(path, args.link)
     print(path, flush=True)
-    fake = Fake(master, args.fps, args.sx)
+    fake = Fake(master, args.fps, "none" if args.bit else args.sx, args.bit or "")
     try:
         while True:
             line = fake.readline()

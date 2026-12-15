@@ -230,7 +230,10 @@ class EspSdrConfig:
     mirror: bool | None = None     # reverse the bins (RF = LO − f); None = auto (S3: yes)
     dc_bins: int = 2               # bins either side of the LO bridged over
     burst_samples: int = 8192      # CAP16 burst length (firmware without SPEC, e.g. the Bit's host mode)
-    burst_captures: int = 4        # bursts per tile, max-held: Wi-Fi/BLE are bursty
+    burst_captures: int = 0        # bursts per tile, max-held (Wi-Fi/BLE are bursty); 0 = auto: 1 on
+                                   # fast-tune firmware (retunes are cheap: same captures/s, finer rows), else 4
+    fasttune_mhz: float = 1000.0   # the Bit's FASTTUNE: no RX recalibration while the LO stays this close;
+                                   # 0 = never send it (stock behaviour)
     baud: int = 2_000_000          # ignored on native USB
     # SX1262 sub-GHz RSSI sweeps (the LilyGO T3-S3's LoRa radio, T3_UI firmware); shares the port
     sx_enabled: bool | None = None # None = when the firmware has it (CAPS SX1262 / SX STATUS?)
@@ -520,6 +523,7 @@ class EspSdrEngine(Accumulating):
         self._geo: Geometry | None = None
         self._row = np.ones(1)
         self.mode = ""                     # spec (on-chip FFT) or burst (CAP16 + FFT here)
+        self.fasttune = False              # the Bit's FASTTUNE / FREQCAP are there
         self._tuned = None
         self._acc_init()
         # SX1262 sweeps on the same port (T3-S3); roles = which streams get port time
@@ -640,7 +644,7 @@ class EspSdrEngine(Accumulating):
             return "2.4 GHz: paused (view hidden)"
         if self.state == "running" and g:
             fam = self.ident.get("family", "?")
-            return (f"{fam} {self.mode} on {short_port(self.port)}  {g.center_hz / 1e6:.0f} MHz ±{g.span_hz / 2e6:g}  "
+            return (f"{fam} {self.mode}{' fast-tune' if self.fasttune else ''} on {short_port(self.port)}  {g.center_hz / 1e6:.0f} MHz ±{g.span_hz / 2e6:g}  "
                     f"{g.tiles} tile{'s' if g.tiles > 1 else ''} × {g.tile_hz / 1e6:g} MHz  "
                     f"{g.profile.sample_rate_hz / 1e6:g} MS/s  {g.bin_hz / 1e3:.0f} kHz/bin  "
                     f"{self.row_rate:.1f} rows/s  dB rel.")
@@ -746,6 +750,14 @@ class EspSdrEngine(Accumulating):
         r = link.command("GAIN HARDWARE" if g == "auto" else f"GAIN MANUAL {int(float(g))}")
         if r.startswith("ERR"):
             log.warning("ESP-SDR gain: %s", r)
+        self.fasttune = False
+        if self.mode == "burst":
+            # The Bit's host mode (bit-spectrum 9fd7f19+): FASTTUNE keeps the RX DC/gain calibration
+            # while the LO stays within 1000 MHz (a recalibration is 15-20 ms of a ~22 ms retune), and
+            # FREQCAP tunes and captures in one round trip. Not in CAPS: an OK here means both are
+            # there; other firmware answers "ERR command".
+            self.fasttune = link.command(f"FASTTUNE {self.cfg.fasttune_mhz:g}").startswith("OK") \
+                if self.cfg.fasttune_mhz else False
         self._detect_sx(link)
         self.state, self.error = "running", ""
         while not self._stop.is_set():
@@ -777,7 +789,8 @@ class EspSdrEngine(Accumulating):
                     if self.mode == "spec":
                         tile = self._spec_run(link, geo, lo, self.cfg.tile_ms, retune=retune)
                     else:
-                        tile = self._burst_tile(link, geo, lo, self.cfg.burst_captures, retune=retune)
+                        caps = self.cfg.burst_captures or (1 if self.fasttune else 4)
+                        tile = self._burst_tile(link, geo, lo, caps, retune=retune)
                     if tile is not None:
                         self._row[i * geo.tile_bins:(i + 1) * geo.tile_bins] = tile
                 else:
@@ -895,17 +908,23 @@ class EspSdrEngine(Accumulating):
 
     def _burst_tile(self, link: Link, geo: Geometry, lo_mhz: int, captures: int, retune: bool = True):
         """CAP16 bursts at one LO, FFT'd here: peak (or mean) over every FFT of every burst."""
-        if retune:
-            self._tune(link, lo_mhz)
         p = geo.profile
+        # FREQCAP (fast-tune firmware, 80 MS/s only): the retune and the first capture in one command
+        freqcap = retune and self.fasttune and p.rate_code == 0
+        if retune and not freqcap:
+            self._tune(link, lo_mhz)
         n = p.bins
         acc, total = None, 0
         peak = self.cfg.detector == "peak"
         mirror = bool(self.cfg.mirror)      # samples arrive as (I, −Q): conjugated = un-mirrored already
-        for _ in range(max(1, captures)):
-            r = link.command(f"CAP16 {self._burst_len} {p.rate_code}").split()
+        for k in range(max(1, captures)):
+            cmd = f"FREQCAP {lo_mhz} {self._burst_len}" if freqcap and k == 0 \
+                else f"CAP16 {self._burst_len} {p.rate_code}"
+            r = link.command(cmd).split()
             if len(r) < 3 or r[0] != "DATA":
-                raise ProtocolError(f"CAP16: {' '.join(r)!r}")
+                raise ProtocolError(f"{cmd.split()[0]}: {' '.join(r)!r}")
+            if freqcap and k == 0:
+                self._tuned = lo_mhz
             count, crc = int(r[1]), int(r[2], 16)
             raw = link.exact(2 * count)
             if zlib.crc32(raw) != crc:
@@ -1012,7 +1031,7 @@ class EspSdrEngine(Accumulating):
 
 # ---------------------------------------------------------------------------- in a child process
 
-_STATUS = ("state", "error", "ident", "port", "mode", "ffts", "drops", "mirror",
+_STATUS = ("state", "error", "ident", "port", "mode", "fasttune", "ffts", "drops", "mirror",
            "sx_ok", "sx_ready", "sx_info", "sx_error", "sx_sweep_ms", "sx_rx_state", "sx_rx_label",
            "sx_rx_packets")
 
