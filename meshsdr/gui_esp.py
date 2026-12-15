@@ -12,6 +12,7 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from .espsdr import EspSdrSource
+from .gui_nav import Navigator, NavViewBox
 from .ui_settings import UISettings
 
 FG, DIM = "#cccccc", "#808080"
@@ -109,7 +110,7 @@ class EspPane(QtWidgets.QWidget):
 
         glw = pg.GraphicsLayoutWidget()
         lay.addWidget(glw, 1)
-        self.band_plot = glw.addPlot(row=0, col=0)
+        self.band_plot = glw.addPlot(row=0, col=0, viewBox=NavViewBox())
         self.band_plot.hideAxis("bottom")
         self.band_plot.getAxis("left").setStyle(showValues=False)
         self.band_plot.setMouseEnabled(x=True, y=False)
@@ -117,7 +118,7 @@ class EspPane(QtWidgets.QWidget):
         rows = 1 + max(src.overlay_rows.values(), default=0)
         self.band_plot.setYRange(0, rows, padding=0)
         self.band_plot.setFixedHeight(rows * 20 + 6)
-        self.spec_plot = glw.addPlot(row=1, col=0)
+        self.spec_plot = glw.addPlot(row=1, col=0, viewBox=NavViewBox())
         self.spec_plot.setLabel("left", src.unit)
         grad = QtGui.QLinearGradient(0, 0, 0, 1)
         grad.setCoordinateMode(QtGui.QGradient.CoordinateMode.ObjectMode)
@@ -130,7 +131,7 @@ class EspPane(QtWidgets.QWidget):
         self.spec_plot.setClipToView(True)
         self.spec_plot.setDownsampling(auto=True, mode="peak")
         self.spec_plot.setYRange(*src.y_range, padding=0)
-        self.wf_plot = glw.addPlot(row=2, col=0)
+        self.wf_plot = glw.addPlot(row=2, col=0, viewBox=NavViewBox())
         self.wf_plot.setLabel("left", "seconds ago")
         self.wf_plot.setLabel("bottom", "MHz")
         self.wf_plot.setMouseEnabled(x=True, y=False)
@@ -146,6 +147,10 @@ class EspPane(QtWidgets.QWidget):
             p.showGrid(x=settings.grid_alpha > 0, y=settings.grid_alpha > 0, alpha=settings.grid_alpha or None)
         self._add_overlays()
         self.spec_plot.scene().sigMouseClicked.connect(lambda ev: ev.double() and self.reset_view())
+        # drag = retune, Ctrl+wheel = dB scale, Ctrl+horizontal wheel = span (meshsdr.gui_nav)
+        self.nav = Navigator((self.band_plot, self.spec_plot, self.wf_plot), self.spec_plot,
+                             can_retune=lambda: True, retune=self._drag_retune, restore=self._apply_x,
+                             span_step=self._span_step, db_changed=lambda lo, hi: self.spec_curve.setFillLevel(lo))
         self._reset_waterfall()
 
         self.timer = QtCore.QTimer(self)
@@ -204,6 +209,37 @@ class EspPane(QtWidgets.QWidget):
         if mhz:
             self.src.set_span(float(mhz))
 
+    def _drag_retune(self, delta_mhz: float):
+        lo, hi = self.src.tune_range_mhz
+        step = 10 ** -self.src.center_decimals              # 2.4 GHz: whole MHz; SX1262: 1 kHz
+        new = min(max(round((self.src._want[0] + delta_mhz) / step) * step, lo), hi)
+        if abs(new - self.src._want[0]) < step / 2:
+            self._apply_x()
+            return
+        self.center_box.blockSignals(True)
+        self.center_box.setValue(new)
+        self.center_box.blockSignals(False)
+        try:
+            self.src.set_center(new * 1e6)                  # the new rows reset the view (_follow_geometry)
+        except ValueError as e:
+            self.status.setText(str(e))
+            self._apply_x()
+
+    def _span_step(self, step: int, _x_mhz: float):
+        spans = self.src.spans_mhz
+        cur = min(range(len(spans)), key=lambda i: abs(spans[i] - self.src.span_mhz))
+        i = min(max(cur + step, 0), len(spans) - 1)
+        if i != cur:
+            self._select_span(spans[i])
+            self.src.set_span(float(spans[i]))
+
+    def _apply_x(self):
+        """x limits and range for the current frequency axis (also after a drag that didn't retune)."""
+        f0, f1 = self.freqs_mhz[0], self.freqs_mhz[-1]
+        for p in (self.band_plot, self.spec_plot, self.wf_plot):
+            p.setLimits(xMin=f0, xMax=f1, minXRange=(f1 - f0) / 500)
+        self.spec_plot.setXRange(f0, f1, padding=0)
+
     def _select_span(self, mhz: float):
         self.span_box.blockSignals(True)
         spans = self.src.spans_mhz
@@ -242,9 +278,7 @@ class EspPane(QtWidgets.QWidget):
         self.wf_img.setRect(QtCore.QRectF(f0, 0, f1 - f0, st.history_s))
         self.wf_plot.setYRange(0, st.history_s, padding=0)
         self.wf_plot.setLimits(yMin=0, yMax=st.history_s)
-        for p in (self.band_plot, self.spec_plot, self.wf_plot):
-            p.setLimits(xMin=f0, xMax=f1, minXRange=(f1 - f0) / 500)
-        self.spec_plot.setXRange(f0, f1, padding=0)
+        self._apply_x()
 
     def _follow_geometry(self) -> bool:
         if self.src.geometry_version != self._geo_seen and self.src.geometry is not None:

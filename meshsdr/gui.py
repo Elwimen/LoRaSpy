@@ -15,6 +15,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 from . import ui_settings
 from .bands import PROTOCOL_COLORS
 from .core import MonitorCore
+from .gui_nav import Navigator, NavViewBox
 from .ui_settings import (COLORMAPS, DETECTORS, DOWNSAMPLE_MODES, FFT_SIZES, GRID_ALPHAS, OPACITIES,
                           TRACE_AVERAGES, WINDOWS, UISettings)
 
@@ -225,14 +226,14 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
         # ---- spectrum + waterfall
         glw = pg.GraphicsLayoutWidget()
-        self.band_plot = glw.addPlot(row=0, col=0)
+        self.band_plot = glw.addPlot(row=0, col=0, viewBox=NavViewBox())
         self.band_plot.hideAxis("bottom")
         self.band_plot.getAxis("left").setStyle(showValues=False)
         self.band_plot.getAxis("left").setPen(pg.mkPen(BG))
         self.band_plot.setMouseEnabled(x=True, y=False)
         self.band_plot.invertY(True)
         glw.nextRow()
-        self.spec_plot = glw.addPlot(row=1, col=0)
+        self.spec_plot = glw.addPlot(row=1, col=0, viewBox=NavViewBox())
         self.spec_plot.setLabel("left", "dBFS")
         # SDR#-style trace: line with a gradient fill down to the bottom of the scale
         grad = QtGui.QLinearGradient(0, 0, 0, 1)
@@ -246,7 +247,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self.spec_plot.setClipToView(True)     # draw only the visible part (downsampling: Plot Options)
         self._trace_avg = None                 # trace average state (linear power)
         glw.nextRow()
-        self.wf_plot = glw.addPlot(row=2, col=0)
+        self.wf_plot = glw.addPlot(row=2, col=0, viewBox=NavViewBox())
         self.wf_plot.setLabel("left", "seconds ago")
         self.wf_plot.setLabel("bottom", "MHz")
         # Time flows upward: the newest line is at the bottom (y=0, "now") and signals rise as they age.
@@ -268,6 +269,10 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self.wf_plot.addItem(self.marker_scatter, ignoreBounds=True)
         self.marker_texts: list[pg.TextItem] = []
         self._add_overlays()
+        # drag = retune (live SDR), Ctrl+wheel = dB scale, Ctrl+horizontal wheel = zoom (gui_nav)
+        self.nav = Navigator((self.band_plot, self.spec_plot, self.wf_plot), self.spec_plot,
+                             can_retune=lambda: getattr(self.core, "tunable", False),
+                             retune=self._drag_retune, restore=self._apply_x, db_changed=self._db_scale_changed)
         self._build_plot_menu()
         self._apply_plot_options()
         self.boxes: dict[int, QtWidgets.QWidget] = {}
@@ -933,6 +938,27 @@ class MonitorWindow(QtWidgets.QMainWindow):
             return
         self.statusBar().showMessage(f"tuned to {hz / 1e6:.6f} MHz", 3000)
 
+    def _drag_retune(self, delta_mhz: float):
+        hz = round(self.core.center_hz + delta_mhz * 1e6, -3)      # 1 kHz steps
+        before = self.core.center_hz
+        self._retune(hz)
+        if abs(self.core.center_hz - before) < 0.5:
+            self._apply_x()                 # refused, or a remote SDR that hasn't moved yet (_tick_slow follows)
+        else:
+            self._follow_center()
+
+    def _apply_x(self):
+        f0, f1 = self.freqs_mhz[0], self.freqs_mhz[-1]
+        for plot in (self.band_plot, self.spec_plot, self.wf_plot):
+            plot.setLimits(xMin=f0, xMax=f1, minXRange=(f1 - f0) / 200)
+        self.spec_plot.setXRange(f0, f1, padding=0)
+
+    def _db_scale_changed(self, lo: float, hi: float):
+        """Ctrl+wheel moved the spectrum's dB scale: the fill and the sub-band labels follow."""
+        self.spec_curve.setFillLevel(lo)
+        for t, x in self.reg_labels:
+            t.setPos(x, lo + 0.06 * (hi - lo))
+
     def _follow_center(self):
         """The tuner was retuned (here or by another front-end): new frequency axis."""
         c = self.core
@@ -941,10 +967,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._center_seen = c.center_hz
         self.dial.setValue(c.center_hz)
         self._reset_waterfall()
-        f0, f1 = self.freqs_mhz[0], self.freqs_mhz[-1]
-        for plot in (self.band_plot, self.spec_plot, self.wf_plot):
-            plot.setLimits(xMin=f0, xMax=f1, minXRange=(f1 - f0) / 200)
-        self.spec_plot.setXRange(f0, f1, padding=0)
+        self._apply_x()
         self.setWindowTitle(f"LoRaSpy — {c.center_hz / 1e6:.4f} MHz @ {c.sample_rate / 1e6:g} MS/s")
         self.peak = None
 

@@ -138,6 +138,13 @@ decoder toggles.
 - Keys: `Ctrl+1`–`Ctrl+4` show/hide the boxes (also toolbar buttons), `[` `]` gain down/up,
   `G` AGC, `K` keys, `R` or double-click resets the view, `Ctrl+,` opens Settings. (Plain `1`–`4`
   type into the frequency dial when it has focus.)
+- Mouse, on every spectrum pane (RTL-SDR, 2.4 GHz, sub-GHz): **drag** the spectrum left/right
+  to retune (the view follows the mouse; the new centre is set on release: RTL-SDR 1 kHz steps,
+  2.4 GHz whole MHz, sub-GHz 1 kHz; an IQ file just pans). **Horizontal scroll** (tilt wheel /
+  touchpad) only pans left/right, and retunes the same way once the scrolling stops.
+  **Ctrl + wheel** zooms the dB scale around the mouse. **Ctrl + Shift + wheel** steps the span
+  on the ESP panes, and zooms the visible bandwidth on the RTL-SDR pane (its bandwidth is the
+  sample rate). The plain wheel zooms the frequency axis as before.
 
 **No decoder is active until you switch one on.** A fresh start (or after *Reset to default
 decoders*) runs nothing; tick decoders in the tree (or `space` in the TUI, `loraspy.py decoder
@@ -437,7 +444,10 @@ EU868 sub-bands of ERC Rec. 70-03.
   (bit-spectrum 9fd7f19+) LoRaSpy also turns on `FASTTUNE` (no RX recalibration on each retune)
   and uses `FREQCAP` (tune and capture in one command), which makes stitched views faster; other
   firmware just answers `ERR command` and nothing changes. On the Bit a fixed gain gives an even
-  waterfall: `"gain": 60` in `esp_sdr` (index 36–78 is 1 dB/step there). With fast-tune one 8192-sample
+  waterfall: `"gain": 66` in `esp_sdr` (index 36–78 is 1 dB/step there). Below ~60 the Bit's own
+  baseband noise sets the floor, so weak signals lose sensitivity (~3 dB at 60); from ~66 the
+  antenna/LNA noise dominates, with 12 dB of headroom left to 78, where the AGC sits on a quiet
+  band (measured on the Bit by the firmware side). With fast-tune one 8192-sample
   burst per tile is the default (`burst_captures` 0 = auto; 4 without fast-tune). Measured on the
   Bit: 120 MHz (2 tiles) 19 rows/s, 1.85–2.75 GHz (15 tiles) 0.40 s per sweep, against 4.3 rows/s
   and 2.0 s with the old retune path and 4 bursts per tile. Open only boards running host-protocol
